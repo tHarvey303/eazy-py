@@ -72,9 +72,9 @@ PRIOR_FLOOR          1.e-2
 ## Redshift Grid
 FIX_ZSPEC            n                  # Fix redshift to catalog zspec
 Z_MIN                0.01               # Minimum redshift
-Z_MAX                12.0                # Maximum redshift
+Z_MAX                12.0                # Maximum redshift (exclusive: the grid stops at the last step below Z_MAX)
 Z_STEP               0.01               # Redshift step size
-Z_STEP_TYPE          1                  #  0 = ZSTEP, 1 = Z_STEP*(1+z) (deprecated in eazypy; only type=1)
+Z_STEP_TYPE          1                  #  0 = ZSTEP, 1 = Z_STEP*(1+z); other values raise an error
 
 ## Zeropoint Offsets
 GET_ZP_OFFSETS       n                  # Look for zphot.zeropoint file and compute zeropoint offsets (deprecated in eazypy)

@@ -1024,6 +1024,14 @@ class PhotoZ(object):
         Set `zgrid` and `trdz` attributes from `Z_MIN`, `Z_MAX`, `Z_STEP`, and 
         `Z_STEP_TYPE` parameters
         
+        - ``Z_STEP_TYPE = 0``: linear steps of ``Z_STEP``
+        - ``Z_STEP_TYPE = 1``: logarithmic steps, ``Z_STEP`` in 
+          :math:`\\Delta z / (1+z)` (`~eazy.utils.log_zgrid`)
+        
+        In both cases the grid starts at ``Z_MIN`` and ``Z_MAX`` is 
+        *exclusive*: the last grid point is the last step below ``Z_MAX``, 
+        e.g., 15.945 for ``Z_MAX = 16`` and ``Z_STEP = 0.01`` with 
+        ``Z_STEP_TYPE = 1``.
         """
         zr = [self.param['Z_MIN'], self.param['Z_MAX']]
         
@@ -1034,7 +1042,12 @@ class PhotoZ(object):
         elif self.param['Z_STEP_TYPE'] == 1:
             self.zgrid = utils.log_zgrid(zr=zr, 
                         dz=self.param['Z_STEP']).astype(self.ARRAY_DTYPE)
-                        
+        
+        else:
+            msg = (f"Z_STEP_TYPE = {self.param['Z_STEP_TYPE']} not supported:"
+                   " must be 0 (linear) or 1 (logarithmic).")
+            raise ValueError(msg)
+            
         #self.NZ = len(self.zgrid)
         self.trdz = utils.trapz_dx(self.zgrid)
 
@@ -6533,9 +6546,43 @@ class TemplateGrid(object):
     def __call__(self, z):
         """
         Interpolate filter flux grid at specified redshift
-        """
         
+        Redshifts within floating-point rounding of the grid edges are 
+        moved onto ``zgrid[0]`` or ``zgrid[-1]``.  The interpolator returns 
+        NaN for redshifts further outside the grid.
+        """
+        z = self._clip_to_edges(z)
         return self.spline(z)*self.scale[:,None]
+
+
+    def _clip_to_edges(self, z):
+        """
+        Move redshifts that are outside the grid by no more than float 
+        rounding onto the grid edges
+        """
+        zg = np.asarray(self.zgrid)
+        if np.issubdtype(zg.dtype, np.floating):
+            eps = np.finfo(zg.dtype).eps
+        else:
+            eps = np.finfo(float).eps
+        
+        z0, z1 = float(zg[0]), float(zg[-1])
+        tol0 = 4*eps*max(1., abs(z0))
+        tol1 = 4*eps*max(1., abs(z1))
+        
+        zarr = np.asarray(z, dtype=float)
+        low = (zarr < z0) & (zarr >= z0 - tol0)
+        high = (zarr > z1) & (zarr <= z1 + tol1)
+        if not (np.any(low) | np.any(high)):
+            return z
+        
+        if zarr.ndim == 0:
+            return z0 if low else z1
+        
+        zarr = zarr.copy()
+        zarr[low] = z0
+        zarr[high] = z1
+        return zarr
 
 
 def _integrate_tempfilt(itemp, templ, zgrid, RES, f_numbers, add_igm, galactic_ebv, Eb, filters):

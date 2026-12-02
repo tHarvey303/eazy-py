@@ -6099,11 +6099,14 @@ calculations.
         Parameters
         ----------
         filter_mask : bool array
-            Optional mask array for a subset of the available filters to include
+            Optional mask array (NFILT) for a subset of the available filters 
+            to include.  A filter is used only if it is True here **and** its
+            pivot wavelength is inside `wave_lim`.
         
         wave_lim : (float, float)
             Only include filters with pivot wavelengths in this range available for
-            the stellar templates
+            the stellar templates.  Note that the default upper limit of 4 um
+            excludes IRAC ch2 (4.5 um).
         
         apply_extcorr : bool
             Apply the MW extinction correction before fitting the templates.  This
@@ -6111,7 +6114,11 @@ calculations.
             not subject to the full extinction used for extragalactic sources
         
         sys_err : float
-            Explicit systematic uncertainty to use, other than ``params['SYS_ERR']``
+            Explicit systematic uncertainty to use instead of 
+            ``params['SYS_ERR']``.  The variance is 
+            ``(efnu_orig**2 + (sys_err*max(fnu, 0))**2) * (ext_redden*zp)**2``,
+            i.e. the same error model as the galaxy fit (without the template
+            error function), and the data are ``fnu*ext_redden*zp``.
         
         stars : list
             List of templates to fit
@@ -6143,10 +6150,13 @@ calculations.
                 - ``star_chi2`` : (NOBJ, NSTAR) chi-squared of the star template fits
                 - ``star_min_ix`` : (NOBJ) Index of the template list at star_min_chi2
                 - ``star_min_chi2`` : (NOBJ) Minimum chi-squared of the template fits
-                - ``star_min_chinu``: (NOBJ) ``star_min_chi2 / (nusefilt - 1)``
+                - ``star_min_chinu``: (NOBJ) ``star_min_chi2 / (N - 1)``, 
+                                      where ``N`` is the number of bands used
+                                      in the stellar fit (NaN for N <= 1)
                 - ``star_gal_chi2``: (NOBJ) chi-squared of the best-fitting galaxy model
                                      with the same uncertainty weights as the stellar 
-                                     template fit
+                                     template fit.  NaN for objects without a 
+                                     galaxy fit (``fmodel`` all zero).
 
         """
         if stars is None:
@@ -6189,71 +6199,64 @@ calculations.
 
         # Least squares normalization of stellar templates
         if subset is None:
-
-            if sys_err is None:
-                _wht = 1/(self.efnu**2+(self.param.params['SYS_ERR']*self.fnu)**2)
-            else:
-                _wht = 1/(self.efnu**2+(sys_err*self.fnu)**2)
-        
-            _wht /= self.zp**2
-            _wht[(~self.ok_data) | (self.efnu <= 0)] = 0
-
+            sl = slice(None)
         else:
-            if sys_err is None:
-                _wht = 1.0/(
-                    self.efnu[subset,:]**2 
-                    + (self.param.params['SYS_ERR'] * self.fnu[subset,:])**2
-                )
-            else:
-                _wht = 1.0 / (
-                    self.efnu[subset,:]**2 + (sys_err * self.fnu[subset,:])**2
-                )
+            sl = subset
         
-            _wht /= self.zp**2
-            _wht[(~self.ok_data[subset,:]) | (self.efnu[subset,:] <= 0)] = 0
-            
+        fnu = self.fnu[sl,:]
+        efnu_orig = self.efnu_orig[sl,:]
+        ok_data = self.ok_data[sl,:]
+        
+        # Fit in the same flux space as the galaxy fit: fnu*ext_redden*zp
+        scl = self.ext_redden*self.zp
+        fnu_corr = fnu*scl
+        
+        # Variance from the catalog uncertainties with a single systematic
+        # term applied to positive fluxes, as in `set_sys_err`
+        if sys_err is None:
+            sys_err = self.param.params['SYS_ERR']
+        
+        with np.errstate(invalid='ignore', divide='ignore', over='ignore'):
+            var = efnu_orig**2 + (sys_err*np.maximum(fnu, 0.))**2
+            var *= scl**2
+            ok = ok_data & (efnu_orig > 0) & np.isfinite(var) & (var > 0)
+            _wht = np.zeros(var.shape)
+            _wht[ok] = 1./var[ok]
+        
+        # Filters to use: inside wave_lim and True in filter_mask
         clip_filter = (self.pivot < wave_lim[0]) | (self.pivot > wave_lim[1])
         if filter_mask is not None:
-             clip_filter &= filter_mask
+            clip_filter |= ~np.asarray(filter_mask, dtype=bool)
              
         _wht[:, clip_filter] = 0
-            
-        if subset is None:
-            _num = np.dot(self.fnu * self.zp * _wht, self.star_flux)
-        else:
-            _num = np.dot(self.fnu[subset,:] * self.zp * _wht, self.star_flux)
-            
+        fnu_corr = np.where(_wht > 0, fnu_corr, 0.)
+        
+        _num = np.dot(fnu_corr * _wht, self.star_flux)
         _den= np.dot(1*_wht, self.star_flux**2)
-        _den[_den == 0] = 0
-        star_tnorm = _num/_den
+        with np.errstate(invalid='ignore', divide='ignore'):
+            star_tnorm = _num/_den
         
         # Chi-squared
         star_chi2 = np.zeros(star_tnorm.shape, dtype=np.float32)
         for i in range(self.NSTAR):
             _m = star_tnorm[:,i:i+1]*self.star_flux[:,i]
-            if subset is None:
-                star_chi2[:,i] = (
-                    (self.fnu * self.zp - _m)**2 * _wht
-                ).sum(axis=1)
-            else:
-                star_chi2[:,i] = (
-                    (self.fnu[subset,:] * self.zp - _m)**2 * _wht
-                ).sum(axis=1)
+            star_chi2[:,i] = ((fnu_corr - _m)**2 * _wht).sum(axis=1)
         
         # "Best" stellar template
         star_min_ix = np.argmin(star_chi2, axis=1)
         star_min_chi2 = star_chi2.min(axis=1)
         
-        if subset is None:
-            star_min_chinu = star_min_chi2 / (self.nusefilt - 1)
-            star_gal_chi2 = (
-                (self.fnu * self.zp - self.fmodel)**2 *_wht
-            ).sum(axis=1)
-        else:
-            star_min_chinu = star_min_chi2 / (self.nusefilt[subset] - 1)
-            star_gal_chi2 = (
-                (self.fnu[subset,:] * self.zp - self.fmodel[subset,:])**2 * _wht
-            ).sum(axis=1)
+        # Degrees of freedom from the bands actually used
+        nuse = (_wht > 0).sum(axis=1)
+        with np.errstate(invalid='ignore', divide='ignore'):
+            star_min_chinu = star_min_chi2 / (nuse - 1)
+        
+        star_min_chinu[nuse <= 1] = np.nan
+        
+        # Galaxy model in the same space, only where there is a galaxy fit
+        fmodel = self.fmodel[sl,:]
+        star_gal_chi2 = ((fnu_corr - fmodel)**2 * _wht).sum(axis=1)
+        star_gal_chi2[~np.any(fmodel != 0, axis=1)] = np.nan
 
         if subset is None:
             # Set attributes

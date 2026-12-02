@@ -49,10 +49,45 @@ def _nnls_numba(A, b):
     Numba implementation of the Lawson-Hanson NNLS algorithm.
 
     Solves argmin_x || Ax - b ||_2 for x >= 0.
+
+    The problem is solved in scaled form, with every column of ``A`` and
+    the vector ``b`` normalised to unit 2-norm, and the solution is
+    unscaled at the end.  The stopping and feasibility tolerances are
+    therefore relative and the result does not depend on the units of
+    ``A`` or ``b``.  (With absolute tolerances, design matrices with
+    entries of order 1e-20, e.g. ``RENORM_TEMPLATES = n``, never entered
+    the active set.)
+
+    The gradient stopping tolerance on the normalised problem is
+    ``max(m, n) * eps**2``, i.e. effectively ``w <= 0`` as in the
+    Lawson-Hanson code behind `scipy.optimize.nnls`.  A looser
+    ``10 * max(m, n) * eps`` stops early on nearly degenerate template
+    sets (chi2 excess up to ~1e-7 relative to scipy).
     """
     m, n = A.shape
+    x_out = np.zeros(n, dtype=np.float64)
+
+    # Column and right-hand-side scaling
+    col_scale = np.ones(n, dtype=np.float64)
+    for j in range(n):
+        cn = np.sqrt(np.sum(A[:, j] ** 2))
+        if cn > 0:
+            col_scale[j] = cn
+
+    b_scale = np.sqrt(np.sum(b ** 2))
+    if not (b_scale > 0):
+        rnorm = np.linalg.norm(b)
+        return x_out, rnorm
+
+    As = np.empty((m, n), dtype=np.float64)
+    for j in range(n):
+        As[:, j] = A[:, j] / col_scale[j]
+    bs = b / b_scale
+
+    tol = max(m, n) * EPSILON * EPSILON
+
     x = np.zeros(n, dtype=np.float64)
-    w = np.dot(A.T, (b - np.dot(A, x)))
+    w = np.dot(As.T, (bs - np.dot(As, x)))
 
     # Active and passive sets
     P = np.zeros(n, dtype=np.bool_)
@@ -60,7 +95,7 @@ def _nnls_numba(A, b):
 
     max_iter = 3 * n
     for _ in range(max_iter):
-        if np.all(w[Z] <= EPSILON):
+        if (not np.any(Z)) or np.all(w[Z] <= tol):
             break
 
         j = np.argmax(w[Z])
@@ -71,15 +106,15 @@ def _nnls_numba(A, b):
 
         # Inner loop is bounded to protect against cycling
         for _inner in range(max_iter):
-            Ap = A[:, P]
-            s, _, _, _ = np.linalg.lstsq(Ap, b)
+            Ap = As[:, P]
+            s, _, _, _ = np.linalg.lstsq(Ap, bs)
 
             s_full = np.zeros(n, dtype=np.float64)
             s_full[P] = s
 
             if np.all(s > -EPSILON):
                 x = s_full
-                w = np.dot(A.T, (b - np.dot(A, x)))
+                w = np.dot(As.T, (bs - np.dot(As, x)))
                 break
 
             alpha = np.inf
@@ -97,8 +132,13 @@ def _nnls_numba(A, b):
             P[(P) & (np.abs(x) < EPSILON)] = False
             Z = ~P
 
-    rnorm = np.linalg.norm(np.dot(A, x) - b)
-    return x, rnorm
+    # Unscale; components accepted within -EPSILON of zero are set to zero
+    for j in range(n):
+        if x[j] > 0:
+            x_out[j] = x[j] * b_scale / col_scale[j]
+
+    rnorm = np.linalg.norm(np.dot(A, x_out) - b)
+    return x_out, rnorm
 
 
 @numba.njit(cache=True, fastmath=FASTMATH_SAFE)
@@ -315,12 +355,13 @@ def template_lsq_numba_covar(fnu_i, efnu_i, Ain, TEFz, zp, renorm_t,
 
 @numba.njit(parallel=True, cache=True)
 def fit_by_redshift_numba(A, fnu_corr, efnu_corr, TEFz, zp, renorm_t,
-                          hess_threshold):
+                          hess_threshold, n_min_colors):
     """
     Fits all objects at a single redshift in parallel using Numba.
 
     Replicates `photoz.fit_by_redshift`, including skipping objects with
-    fewer than two valid bands (which keep chi2 = 0).
+    fewer than ``n_min_colors`` valid bands (``efnu_corr > 0``), which
+    keep chi2 = 0.
     """
     NOBJ, NFILT = fnu_corr.shape
     NTEMP = A.shape[0]
@@ -333,7 +374,7 @@ def fit_by_redshift_numba(A, fnu_corr, efnu_corr, TEFz, zp, renorm_t,
         for k in range(NFILT):
             if efnu_corr[iobj, k] > 0:
                 nvalid += 1
-        if nvalid < 2:
+        if nvalid < n_min_colors:
             continue
 
         chi2_obj, coeffs_obj, _ = template_lsq_numba(
@@ -347,14 +388,18 @@ def fit_by_redshift_numba(A, fnu_corr, efnu_corr, TEFz, zp, renorm_t,
 
 
 def fit_by_redshift_dispatcher(fitter_name, A, fnu_corr, efnu_corr, TEFz, zp,
-                               renorm_t, hess_threshold):
+                               renorm_t, hess_threshold, n_min_colors=2):
     """
     Selects the fitting function based on the provided name.
     This allows for easy extension to other numba-based fitters.
+
+    ``n_min_colors`` is the minimum number of valid bands for an object to
+    be fit (``N_MIN_COLORS`` parameter).
     """
     if fitter_name.lower() == 'numba_nnls':
         return fit_by_redshift_numba(
-            A, fnu_corr, efnu_corr, TEFz, zp, renorm_t, hess_threshold
+            A, fnu_corr, efnu_corr, TEFz, zp, renorm_t, hess_threshold,
+            int(n_min_colors)
         )
     else:
         raise ValueError(
@@ -418,7 +463,13 @@ def _single_object_fit_at_zbest_numba(fnu_i, efnu_i, A, TEFz, zp, ndraws,
     draws from the fit covariance, and propagate them to the model fluxes.
 
     Matches the per-object body of `photoz._fit_at_zbest_group`: the draws
-    are *not* clipped to be positive.
+    are *not* clipped to be positive.  If draws were requested but cannot
+    be generated, ``efmodel = -1``: for an invalid fit (no valid bands or
+    templates; the draws stay zero) and for a non-finite covariance of the
+    active templates (the draws are NaN).
+
+    The draws use numba's global random state; seed it per object
+    (`seed_numba_rng`) for reproducible draws.
     """
     ndraws_int = int(ndraws)
     NTEMP, NFILT = A.shape
@@ -432,6 +483,11 @@ def _single_object_fit_at_zbest_numba(fnu_i, efnu_i, A, TEFz, zp, ndraws,
     if ndraws_int <= 0:
         return chi2, coeffs, fmodel, efmodel, coeffs_draws
 
+    if not np.isfinite(chi2):
+        # Invalid fit (photoz.template_lsq returns draws=None)
+        efmodel[:] = -1.0
+        return chi2, coeffs, fmodel, efmodel, coeffs_draws
+
     active_indices = np.where(coeffs > 0)[0]
     n_active = len(active_indices)
     if n_active == 0:
@@ -439,6 +495,10 @@ def _single_object_fit_at_zbest_numba(fnu_i, efnu_i, A, TEFz, zp, ndraws,
 
     covar_active, covar_ok = _gather_active_covar(covar, active_indices)
     if not covar_ok:
+        # Singular covariance: python draws are NaN for active templates
+        efmodel[:] = -1.0
+        for i in range(n_active):
+            coeffs_draws[:, active_indices[i]] = np.nan
         return chi2, coeffs, fmodel, efmodel, coeffs_draws
 
     draws = multivariate_normal_numba(

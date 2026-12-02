@@ -1872,7 +1872,8 @@ class PhotoZ(object):
                 
                 # Call the JIT-compiled function
                 chi2_z, coeffs_z = fit_by_redshift_dispatcher(
-                    'numba_nnls', A, fnu_corr, efnu_corr, TEFz, self.zp, renorm_t, hess_threshold
+                    'numba_nnls', A, fnu_corr, efnu_corr, TEFz, self.zp, renorm_t, hess_threshold,
+                    n_min_colors=self.n_min_colors
                 )
                 
                 self.chi2_fit[idx_fit, iz] = chi2_z
@@ -1894,7 +1895,8 @@ class PhotoZ(object):
                     self.param.params['VERBOSITY'], 
                     fitter,
                     renorm_t,
-                    hess_threshold
+                    hess_threshold,
+                    n_min_colors=self.n_min_colors
                 )
                 
                 self.chi2_fit[idx_fit,iz] = _res[1]
@@ -1922,7 +1924,8 @@ class PhotoZ(object):
                      self.param.params['VERBOSITY'],
                      fitter,
                      renorm_t,
-                     hess_threshold
+                     hess_threshold,
+                     self.n_min_colors
                     )
                 ) 
                 for iz, z in enumerate(self.zgrid)
@@ -1941,7 +1944,8 @@ class PhotoZ(object):
             if verbose:
                 print('Compute best fits')
             
-            self.fit_at_zbest(zbest=None, prior=prior, beta_prior=beta_prior)
+            self.fit_at_zbest(zbest=None, prior=prior, beta_prior=beta_prior,
+                              use_numba=use_numba)
         else:
             self.compute_lnp(prior=prior, beta_prior=beta_prior)
             
@@ -2030,7 +2034,11 @@ class PhotoZ(object):
         
         Returns
         -------
-        Sets `zml` attribute
+        Sets `zml` and `zml_edge` attributes.  Objects that were fit
+        (``has_chi2``) get the redshift of maximum `lnp`, which is the edge
+        grid value ``zgrid[0]`` or ``zgrid[-1]`` when the maximum is at
+        an edge of the grid (flagged by ``zml_edge = -1 / +1``).  Objects
+        that were not fit get ``zml = -1`` and ``zml_edge = 0``.
         """
         #izbest = np.argmin(self.chi2_fit, axis=1)
         izbest = self.izbest*1
@@ -2044,6 +2052,7 @@ class PhotoZ(object):
                                         clip_wavelength=clip_wavelength)
         
         self.zml[~has_chi2] = -1
+        self.zml_edge[~has_chi2] = 0
         
         self.ZML_WITH_PRIOR = prior
         self.ZML_WITH_BETA_PRIOR = beta_prior
@@ -2055,6 +2064,19 @@ class PhotoZ(object):
         
         If `zbest` not specified, then will fit at the maximum likelihood
         redshift from the `zml` attribute.
+        
+        Objects are fit if ``zgrid[0] <= zbest <= zgrid[-1]`` (closed
+        interval, the range where `tempfilt` is defined).  Other objects in
+        `selection` (all objects if ``selection=None``), e.g. not fitted
+        (``zbest = -1``) or with a user redshift outside the grid, get the
+        sentinel outputs ``coeffs_best = fmodel = efmodel = 0``,
+        ``chi2_best = -1`` (and zero `coeffs_draws` with `get_err`).
+        
+        With `get_err`, the coefficient draws of each object are seeded from
+        (`random_seed`, object index in the catalogue), so they do not depend
+        on `selection`, `n_proc`, `par_skip` or the other objects in the
+        call.  `efmodel` is -1 for objects whose draws could not be
+        generated.
         
         """
         import multiprocessing as mp
@@ -2084,7 +2106,8 @@ class PhotoZ(object):
                 recompute_zml |= beta_prior is not self.ZML_WITH_BETA_PRIOR
                 
             if recompute_zml:
-                self.evaluate_zml(prior=prior, beta_prior=beta_prior)
+                self.evaluate_zml(prior=prior, beta_prior=beta_prior,
+                                  clip_wavelength=clip_wavelength)
 
             self.ZPHOT_USER = False
             self.zbest = self.zml
@@ -2106,17 +2129,35 @@ class PhotoZ(object):
         efnu_corr = self.efnu*self.ext_redden*self.zp
         efnu_corr[~self.ok_data] = self.param['NOT_OBS_THRESHOLD'] - 9.
         
-        subset = (self.zbest > self.zgrid[0]) & (self.zbest < self.zgrid[-1])
+        in_grid = np.isfinite(self.zbest)
+        in_grid &= (self.zbest >= self.zgrid[0]) 
+        in_grid &= (self.zbest <= self.zgrid[-1])
+        
         if selection is not None:
-            subset &= selection
-            
+            if np.asarray(selection).dtype == bool:
+                in_sel = np.asarray(selection)
+            else:
+                in_sel = np.zeros(self.NOBJ, dtype=bool)
+                in_sel[selection] = True
+        else:
+            in_sel = np.ones(self.NOBJ, dtype=bool)
+        
+        subset = in_grid & in_sel
         idx = self.idx[subset]
-
-        np.random.seed(self.random_seed)
-        if use_numba:
-            # numba has its own random state, separate from numpy's
-            from .numba_utils import seed_numba_rng
-            seed_numba_rng(self.random_seed)
+        
+        # Sentinel outputs for objects that can't be fit at zbest
+        ix_skip = self.idx[in_sel & ~in_grid]
+        self.coeffs_best[ix_skip,:] = 0.
+        self.fmodel[ix_skip,:] = 0.
+        self.efmodel[ix_skip,:] = 0.
+        self.chi2_best[ix_skip] = -1
+        if get_err:
+            self.coeffs_draws[ix_skip,:,:] = 0.
+        
+        # Base seed for the per-object draws
+        draw_seed = self.random_seed
+        if draw_seed is None:
+            draw_seed = int(np.random.SeedSequence().entropy % 2**32)
 
         if n_proc <= 0:
             np_check = 1
@@ -2144,7 +2185,8 @@ class PhotoZ(object):
                                  ) + worker_args_tuple
 
             _ix, _coeffs, _fmod, _efmod, _chi2, _cdraws = worker_func(
-                *((idx,) + worker_args_serial), threads=0
+                *((idx,) + worker_args_serial), threads=0,
+                random_seed=draw_seed
             )
             
             self.coeffs_best[_ix,:] = _coeffs
@@ -2163,7 +2205,7 @@ class PhotoZ(object):
                            fnu_corr[idx[i::skip],:], efnu_corr[idx[i::skip],:],
                            self.zbest[idx[i::skip]])
                            + worker_args_tuple),
-                    kwds={'threads': skip}
+                    kwds={'threads': skip, 'random_seed': draw_seed}
                 ) 
                 for i in range(skip)
             ]
@@ -3848,9 +3890,16 @@ class PhotoZ(object):
         efnu_corr = self.efnu*self.ext_redden*self.zp
         efnu_corr[~self.ok_data] = self.param['NOT_OBS_THRESHOLD'] - 9.
         
-        idx = self.idx[self.zbest > self.zgrid[0]]
+        # Objects with zbest on the closed grid interval
+        in_grid = np.isfinite(self.zbest)
+        in_grid &= (self.zbest >= self.zgrid[0])
+        in_grid &= (self.zbest <= self.zgrid[-1])
+        idx = self.idx[in_grid]
         
-        np.random.seed(self.random_seed)
+        # Base seed for per-object draws (python path)
+        draw_seed = self.random_seed
+        if draw_seed is None:
+            draw_seed = int(np.random.SeedSequence().entropy % 2**32)
         
         if n_proc < 0:
             n_proc = np.maximum(mp.cpu_count() - 2, 1)
@@ -3882,7 +3931,8 @@ class PhotoZ(object):
             worker_args = (fnu_corr[idx,:], efnu_corr[idx,:], izbest[idx], 
                            self.zbest[idx]) + worker_args_tuple[4:]
             
-            _ix, _frest = worker_func(idx, *worker_args, 0)
+            _ix, _frest = worker_func(idx, *worker_args, 0, 
+                                      random_seed=draw_seed)
             f_rest[_ix,:,:] = _frest
         else:
             # Parallel execution
@@ -3899,7 +3949,7 @@ class PhotoZ(object):
                      fnu_corr[idx[i::skip],:], efnu_corr[idx[i::skip],:],
                      izbest[idx[i::skip]], self.zbest[idx[i::skip]])
                      + worker_args_tuple[4:], 
-                    kwds={'threads': skip}
+                    kwds={'threads': skip, 'random_seed': draw_seed}
                 )
                 for i in range(skip)
             ]
@@ -3961,6 +4011,27 @@ class PhotoZ(object):
         Returns
         -------
         Updates `lnp`, `lnpmax` attributes.
+        
+        Notes
+        -----
+        The log-likelihood is 
+        
+            ``lnp = -chi2_fit / 2 + tef_lnp (+ log prior terms) - norm``
+            
+        where ``tef_lnp = -0.5 * sum(log(var(z)))`` is the normalization of
+        the Gaussian likelihood with the redshift-dependent template error
+        function (`~eazy.photoz.PhotoZ.compute_tef_lnp`).  With the TEF on,
+        `zml` and the P(z) products therefore maximize / integrate
+        ``chi2_fit - 2 * tef_lnp`` (`~eazy.photoz.PhotoZ.chi2_with_tef`),
+        not `chi2_fit`, which is what the ``chi2`` output columns are 
+        based on.
+        
+        Objects that were not fit (all ``chi2_fit == 0``) get 
+        ``lnp = -inf`` at all redshifts, i.e. ``exp(lnp) = 0`` rather than a
+        flat P(z).
+        
+        The arithmetic is done in float64; `lnp` is stored as 
+        `ARRAY_DTYPE`.
             
         """
         import time
@@ -3968,7 +4039,7 @@ class PhotoZ(object):
         has_chi2 = (self.chi2_fit != 0).sum(axis=1) > 0 
         #min_chi2 = self.chi2_fit[has_chi2,:].min(axis=1)
         
-        loglike = -self.chi2_fit[has_chi2,:]/2.
+        loglike = -np.asarray(self.chi2_fit[has_chi2,:], dtype=np.float64)/2.
         #pz = np.exp(-(self.chi2_fit[has_chi2,:].T-min_chi2)/2.).T
         
         if self.param['VERBOSITY'] >= 2:
@@ -4022,6 +4093,7 @@ class PhotoZ(object):
         
         if in_place:
             self.lnp[has_chi2,:] = lnp
+            self.lnp[~has_chi2,:] = -np.inf
             self.lnpmax[has_chi2] = -log_norm
         
             self.lnp_with_prior = prior
@@ -4036,6 +4108,43 @@ class PhotoZ(object):
         del(lnp)
 
 
+    @property
+    def chi2_with_tef(self):
+        """
+        The chi2-like quantity that `lnp` (and hence `zml` and P(z)) is 
+        based on, ``chi2_fit - 2 * tef_lnp`` in float64 
+        (`~eazy.photoz.PhotoZ.compute_lnp`), or `chi2_fit` if the TEF 
+        normalization `tef_lnp` was not computed.  Priors are not included.
+        
+        ``tef_lnp`` contains a redshift-independent term, so only 
+        differences in redshift are meaningful (e.g., between low- and 
+        high-z solutions).  Rows of objects that were not fit are left as in
+        `chi2_fit` (zeros).
+        """
+        chi2 = np.array(self.chi2_fit, dtype=np.float64)
+        tef_lnp = getattr(self, 'tef_lnp', None)
+        if tef_lnp is None:
+            return chi2
+        
+        has_chi2 = (self.chi2_fit != 0).sum(axis=1) > 0
+        chi2[has_chi2,:] -= 2*np.asarray(tef_lnp[has_chi2,:], 
+                                         dtype=np.float64)
+        return chi2
+    
+    
+    @property
+    def n_min_colors(self):
+        """
+        Minimum number of valid bands (``efnu > 0``) for an object to be 
+        fit, from the ``N_MIN_COLORS`` parameter (2 if not set).
+        """
+        val = self.param.params.get('N_MIN_COLORS', None)
+        try:
+            return int(float(val))
+        except (TypeError, ValueError):
+            return 2
+    
+    
     def get_maxlnp_redshift(self, prior=False, beta_prior=False, clip_wavelength=1100):
         """Fit parabola to `lnp` to get continuous max(lnp) redshift.
         
@@ -4049,15 +4158,22 @@ class PhotoZ(object):
         Returns
         -------
         zml : array (NOBJ)
-            Redshift where lnp is maximized
+            Redshift where lnp is maximized.  If the maximum is at the first
+            or last grid point, this is ``zgrid[0]`` or ``zgrid[-1]``.  
+            Objects that were not fit get -1.
         
         maxlnp : array (NOBJ) 
-            Maximum of lnp
+            Maximum of lnp (0 for objects that were not fit)
+        
+        Also sets the `zml_edge` attribute (int8): -1 / +1 if the maximum of
+        `lnp` is at ``zgrid[0]`` / ``zgrid[-1]``, 0 otherwise (including 
+        objects that were not fit).
+        
+        The parabola through the maximum and its two neighbours is used only
+        if it has a maximum (negative curvature) inside 
+        ``[z_{i-1}, z_{i+1}]``, otherwise the grid value is returned.
             
         """
-        #from scipy import polyfit, polyval
-        from numpy import polyfit, polyval
-        
         self.compute_lnp(prior=prior, beta_prior=beta_prior, 
                          clip_wavelength=clip_wavelength)
                          
@@ -4067,10 +4183,16 @@ class PhotoZ(object):
         #izbest0 = np.argmin(self.chi2_fit, axis=1)
         izmax = np.argmax(self.lnp, axis=1)*has_chi2
         
-        zbest = self.zgrid[izmax]
+        zbest = self.zgrid[izmax].astype(np.float64)
         lnpmax = np.zeros_like(zbest)
+        lnpmax[has_chi2] = self.lnp[self.idx[has_chi2], izmax[has_chi2]]
         
-        zbest[izmax == 0] = -1
+        zbest[~has_chi2] = -1
+        
+        zml_edge = np.zeros(self.NOBJ, dtype=np.int8)
+        zml_edge[has_chi2 & (izmax == 0)] = -1
+        zml_edge[has_chi2 & (izmax == self.NZ-1)] = 1
+        self.zml_edge = zml_edge
         
         mask = (izmax > 0) & (izmax < self.NZ-1) & has_chi2
         
@@ -4081,21 +4203,32 @@ class PhotoZ(object):
         # Analytic parabola fit
         iz_ = izmax[self.idx[mask]]
         
-        _x = np.array([self.zgrid[iz-1:iz+2] for iz in iz_])
+        _x = np.array([self.zgrid[iz-1:iz+2] for iz in iz_], 
+                      dtype=np.float64)
         _y = np.array([self.lnp[iobj, iz-1:iz+2] 
-                       for iz, iobj in zip(iz_, self.idx[mask])])
+                       for iz, iobj in zip(iz_, self.idx[mask])],
+                      dtype=np.float64)
 
         dx = np.diff(_x, axis=1).T
         dx2 = np.diff(_x**2, axis=1).T
         dy = np.diff(_y, axis=1).T
 
-        c2 = (dy[1]/dx[1] - dy[0]/dx[0]) / (dx2[1]/dx[1] - dx2[0]/dx[0])
-        c1 = (dy[0] - c2 * dx2[0])/dx[0]
-        c0 = _y.T[0] - c1*_x.T[0] - c2*_x.T[0]**2
+        with np.errstate(divide='ignore', invalid='ignore', over='ignore'):
+            c2 = (dy[1]/dx[1] - dy[0]/dx[0]) / (dx2[1]/dx[1] - dx2[0]/dx[0])
+            c1 = (dy[0] - c2 * dx2[0])/dx[0]
+            c0 = _y.T[0] - c1*_x.T[0] - c2*_x.T[0]**2
+            
+            zv = -c1/2/c2
+            lv = c2*zv**2+c1*zv+c0
+        
+        # Use the vertex only for a maximum inside the bracketing points; 
+        # otherwise (no curvature, ties) keep the grid value
+        ok = (c2 < 0) & np.isfinite(zv) & np.isfinite(lv)
+        ok &= (zv >= _x[:,0]) & (zv <= _x[:,2])
         
         _m = self.idx[mask]
-        zbest[_m] = -c1/2/c2
-        lnpmax[_m] = c2*zbest[_m]**2+c1*zbest[_m]+c0
+        zbest[_m[ok]] = zv[ok]
+        lnpmax[_m[ok]] = lv[ok]
         
         del(_x)
         del(_y)
@@ -4162,10 +4295,10 @@ class PhotoZ(object):
         zsq = np.dot(self.zgrid[:,None], np.ones_like(self.zgrid)[None,:])
         L = self._loss((zsq-self.zgrid)/(1+self.zgrid))
         
-        Rz = self.lnp*0.
+        Rz = np.zeros_like(self.lnp)
         
         has_chi2 = (self.chi2_fit != 0).sum(axis=1) > 0 
-        hasz = self.zbest > self.zgrid[0]
+        hasz = self.zbest >= self.zgrid[0]
         idx = self.idx[hasz & (has_chi2)]
         
         for i in idx:
@@ -4187,7 +4320,7 @@ class PhotoZ(object):
         "Risk" function from Tanaka et al. 2017
         """
         has_chi2 = (self.chi2_fit != 0).sum(axis=1) > 0 
-        mask = (has_chi2) & (self.zbest > self.zgrid[0])
+        mask = (has_chi2) & (self.zbest >= self.zgrid[0])
         
         zbest_grid = np.dot(self.zbest[mask, None],
                             np.ones_like(self.zgrid)[None,:])
@@ -4247,7 +4380,9 @@ class PhotoZ(object):
         Returns
         -------
         zlimits : (NOBJ, M) array
-            Where `M` is the number of `percentiles` requested.
+            Where `M` is the number of `percentiles` requested.  Computed
+            for all objects that were fit (including those whose P(z) peaks
+            at an edge of the grid); zero for objects that were not fit.
             
         """
         import scipy.interpolate 
@@ -4264,7 +4399,8 @@ class PhotoZ(object):
         zr = [self.param['Z_MIN'], self.param['Z_MAX']]
         zgrid_zoom = utils.log_zgrid(zr=zr,dz=self.param['Z_STEP']/oversample)
                 
-        ok = self.zbest > self.zgrid[0]      
+        # Objects that were fit
+        ok = (self.chi2_fit != 0).sum(axis=1) > 0 
         if selection is not None:
             ok &= selection
         
@@ -4324,7 +4460,8 @@ class PhotoZ(object):
         """
         import peakutils
         
-        ok = self.zbest > self.zgrid[0]      
+        # Objects that were fit
+        ok = (self.chi2_fit != 0).sum(axis=1) > 0 
 
         peaks = [0]*self.NOBJ
         numpeaks = np.zeros(self.NOBJ, dtype=int)
@@ -4464,6 +4601,18 @@ class PhotoZ(object):
         n_proc : int
             Number of parrallel processes 
         
+        percentile_limits : list
+            Percentiles of the parameter distributions from the coefficient
+            draws (`coeffs_draws`, if `get_err`) for the ``*_p`` columns.
+            The draws are clipped at zero before the parameters are 
+            computed (``coeffs_draws = max(coeffs_draws, 0)``), since 
+            negative template contributions are unphysical for the 
+            parameters.  This is the upstream modelling choice; it biases 
+            the percentiles of parameters with many clipped draws.  
+            Percentiles ignore NaN draws (`numpy.nanpercentile`).  Rows 
+            without valid draws (e.g., objects not fit, ``zbest <= -1``) get
+            the same -9e29 fill as the point estimates.
+        
         Returns
         -------
         tab: `astropy.table.Table`
@@ -4585,9 +4734,11 @@ class PhotoZ(object):
             if to_physical is not None:
                 rest_draws = np.transpose((coeffs_draws.T*to_physical).T, 
                                         axes=(1,0,2))                                    
-                # Remove unit (which should be null)
+                # Remove unit (which should be null).  Non-finite values
+                # (e.g., zbest = -1 rows) are left as NaN so that the *_p
+                # columns get the same fill as the point estimates
                 rest_draws = np.array(rest_draws)
-                rest_draws[~np.isfinite(rest_draws)] = 0.
+                rest_draws[~np.isfinite(rest_draws)] = np.nan
         else:
             draws_norm = None
             coeffs_draws = None
@@ -4917,8 +5068,11 @@ class PhotoZ(object):
             for col in par_draws_table:
                 pcol = col+'_p'
                 #print('xxx', col, par_draws_table[col].shape)
-                tab[pcol] = np.percentile(par_draws_table[col],
-                                          percentile_limits, axis=0).T
+                with warnings.catch_warnings():
+                    # All-NaN rows -> NaN, filled below
+                    warnings.simplefilter('ignore', RuntimeWarning)
+                    tab[pcol] = np.nanpercentile(par_draws_table[col],
+                                                 percentile_limits, axis=0).T
                 
                 if col in column_formats:
                     tab[pcol].format = column_formats[col]
@@ -5637,6 +5791,20 @@ calculations.
         tab : `astropy.table.Table`
             Table object. Output columns described 
             `here <../eazy/zout_columns.html>`_.
+            
+            ``z_ml`` is the redshift of maximum `lnp`.  For objects that 
+            were fit it is a grid edge (``zgrid[0]`` or ``zgrid[-1]``) when
+            the maximum is there, flagged by ``z_ml_edge`` (-1 / +1, 0 
+            otherwise); objects that were not fit have ``z_ml = -1``.
+            
+            ``z_ml_chi2``, ``z_phot_chi2`` and ``raw_chi2`` are based on 
+            `chi2_fit` alone, while ``z_ml``, ``z025`` ... ``z975`` and the
+            risk columns come from `lnp`, which also includes the TEF 
+            normalization ``tef_lnp`` (and priors): see 
+            `~eazy.photoz.PhotoZ.compute_lnp` and 
+            `~eazy.photoz.PhotoZ.chi2_with_tef`.  With the TEF on, 
+            ``z_raw_chi2`` can therefore differ from ``z_ml`` even without
+            priors.
         
         hdu : `astropy.io.fits.HDUList` or None
             More fit data (coeffs, zgrid) needed for recreating fit state
@@ -5677,6 +5845,16 @@ calculations.
         )
         
         tab['z_ml'] = self.zbest
+        zml_edge = getattr(self, 'zml_edge', None)
+        if zml_edge is None:
+            zml_edge = np.zeros(self.NOBJ, dtype=np.int8)
+            has_chi2 = (self.chi2_fit != 0).sum(axis=1) > 0
+            zml_edge[has_chi2 & (self.zbest == self.zgrid[0])] = -1
+            zml_edge[has_chi2 & (self.zbest == self.zgrid[-1])] = 1
+            
+        tab['z_ml_edge'] = zml_edge
+        tab['z_ml_edge'].description = ('-1/+1: max lnp at first/last '
+                                        'zgrid point')
         tab['z_ml_chi2'] = self.chi2_best 
         tab['z_ml_risk'] = self.zbest_risk
             
@@ -6956,7 +7134,7 @@ def _integrate_tempfilt(itemp, templ, zgrid, RES, f_numbers, add_igm, galactic_e
     return itemp, tempfilt
 
 
-def fit_by_redshift(iz, z, A, fnu_corr, efnu_corr, TEFz, zp, verbose, fitter, renorm_t, hess_threshold):
+def fit_by_redshift(iz, z, A, fnu_corr, efnu_corr, TEFz, zp, verbose, fitter, renorm_t, hess_threshold, n_min_colors=2):
     r"""
     Fit all objects in the catalog at a given reshift for parallelization
     
@@ -6993,6 +7171,11 @@ def fit_by_redshift(iz, z, A, fnu_corr, efnu_corr, TEFz, zp, verbose, fitter, re
     
     hess_threshold : float
     
+    n_min_colors : int
+        Minimum number of valid bands (``efnu_corr > 0``) for an object to
+        be fit (``N_MIN_COLORS`` parameter).  Objects with fewer keep
+        ``chi2 = 0`` and are treated as not fitted.
+    
     Returns
     -------
     iz : int
@@ -7020,7 +7203,7 @@ def fit_by_redshift(iz, z, A, fnu_corr, efnu_corr, TEFz, zp, verbose, fitter, re
         efnu_i = efnu_corr[iobj,:]
         ok_band = (efnu_i > 0)
         
-        if ok_band.sum() < 2:
+        if ok_band.sum() < n_min_colors:
             continue
         
         _res = template_lsq(
@@ -7039,10 +7222,57 @@ def fit_by_redshift(iz, z, A, fnu_corr, efnu_corr, TEFz, zp, verbose, fitter, re
     return iz, chi2, coeffs
 
 
-def _fit_at_zbest_group(ix, fnu_corr, efnu_corr, zbest, zp, get_err, fitter, renorm_t, hess_threshold, tempfilt, TEF, ARRAY_DTYPE, threads=0):
+def _object_random_seeds(random_seed, ix, stream=0):
+    """
+    Per-object random seeds derived from ``random_seed`` and the object 
+    index ``ix`` in the full catalog (splitmix64 hash), so that random draws
+    for an object do not depend on which other objects are fit in the same 
+    call, on batching or on multiprocessing.
+    
+    Parameters
+    ----------
+    random_seed : int
+        Base seed (`~eazy.photoz.PhotoZ.random_seed`)
+    
+    ix : array-like of int
+        Object indices in the full catalog
+    
+    stream : int
+        Independent stream label, e.g., to decorrelate the 
+        `~eazy.photoz.PhotoZ.fit_at_zbest` and 
+        `~eazy.photoz.PhotoZ.rest_frame_fluxes` draws of the same object.
+    
+    Returns
+    -------
+    seeds : array of ``uint32``
+        Seeds suitable for `numpy.random.seed` and the numba RNG.
+    """
+    mask64 = (1 << 64) - 1
+    
+    def _mix(x):
+        x = (x ^ (x >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
+        x = (x ^ (x >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
+        return x ^ (x >> np.uint64(31))
+    
+    with np.errstate(over='ignore'):
+        base = np.array([(int(random_seed) * 0x9E3779B97F4A7C15 + 
+                          int(stream)) & mask64], dtype=np.uint64)
+        base = _mix(base)
+        x = np.atleast_1d(np.asarray(ix)).astype(np.uint64) + np.uint64(1)
+        x = _mix(base + x * np.uint64(0x9E3779B97F4A7C15))
+        
+    return (x >> np.uint64(32)).astype(np.uint32)
+
+
+def _fit_at_zbest_group(ix, fnu_corr, efnu_corr, zbest, zp, get_err, fitter, renorm_t, hess_threshold, tempfilt, TEF, ARRAY_DTYPE, threads=0, random_seed=None):
     """
     Standalone function for fitting individual objects and getting 
     coefficients and random draws.
+    
+    Objects with ``zgrid[0] <= zbest <= zgrid[-1]`` are fit.  If 
+    `random_seed` is not None, the draws of each object are seeded from
+    (`random_seed`, ``ix``).  If draws are requested but can't be generated
+    (invalid fit or singular covariance), ``efmodel = -1``.
     """
     NOBJ = len(ix)
     NTEMP = tempfilt.NTEMP
@@ -7058,9 +7288,15 @@ def _fit_at_zbest_group(ix, fnu_corr, efnu_corr, zbest, zp, get_err, fitter, ren
     if get_err > 0:
         NDRAWS = int(get_err)
         coeffs_draws = np.zeros((NOBJ, NDRAWS, NTEMP), dtype=ARRAY_DTYPE)
-        
-    idx_iter = np.where((zbest > tempfilt.zgrid[0]) & 
-                        (zbest < tempfilt.zgrid[-1]))[0]
+    
+    if (NDRAWS > 0) & (random_seed is not None):
+        seeds = _object_random_seeds(random_seed, ix)
+    else:
+        seeds = None
+    
+    idx_iter = np.where(np.isfinite(zbest) &
+                        (zbest >= tempfilt.zgrid[0]) & 
+                        (zbest <= tempfilt.zgrid[-1]))[0]
     
     for iobj in idx_iter:
         zi = zbest[iobj]
@@ -7070,6 +7306,9 @@ def _fit_at_zbest_group(ix, fnu_corr, efnu_corr, zbest, zp, get_err, fitter, ren
         fnu_i = fnu_corr[iobj, :]
         efnu_i = efnu_corr[iobj,:]
         
+        if seeds is not None:
+            np.random.seed(seeds[iobj])
+        
         _res = template_lsq(fnu_i, efnu_i, A, TEFz, zp, NDRAWS, fitter, 
                               renorm_t, hess_threshold)
         chi2, coeffs, fmod, draws = _res
@@ -7078,16 +7317,26 @@ def _fit_at_zbest_group(ix, fnu_corr, efnu_corr, zbest, zp, get_err, fitter, ren
         coeffs_best[iobj,:] = coeffs
         fmodel[iobj,:] = fmod
         
-        if get_err > 0 and draws is not None:
-            efm = np.diff(np.percentile(np.dot(draws, A), [16,84], axis=0), axis=0)/2.
-            efmodel[iobj,:] = efm
-            coeffs_draws[iobj, :, :] = draws
+        if get_err > 0:
+            if draws is None:
+                efmodel[iobj,:] = -1
+            elif not np.all(np.isfinite(draws)):
+                efmodel[iobj,:] = -1
+                coeffs_draws[iobj, :, :] = draws
+            else:
+                efm = np.diff(np.percentile(np.dot(draws, A), [16,84], axis=0), axis=0)/2.
+                efmodel[iobj,:] = efm
+                coeffs_draws[iobj, :, :] = draws
             
     return ix, coeffs_best, fmodel, efmodel, chi2_best, coeffs_draws
 
-def _fit_rest_group(ix, fnu_corr, efnu_corr, izbest, zbest, zp, get_err, fitter, renorm_t, hess_threshold, tempfilt, ARRAY_DTYPE, rf_tempfilt, percentiles, rf_lc, pad_width, max_err, threads=0):
+def _fit_rest_group(ix, fnu_corr, efnu_corr, izbest, zbest, zp, get_err, fitter, renorm_t, hess_threshold, tempfilt, ARRAY_DTYPE, rf_tempfilt, percentiles, rf_lc, pad_width, max_err, threads=0, random_seed=None):
     """
     Standalone function for fitting rest-frame fluxes for individual objects
+    
+    Objects with ``zgrid[0] <= zbest <= zgrid[-1]`` are fit.  If 
+    `random_seed` is not None, the draws of each object are seeded from
+    (`random_seed`, ``ix``).
     """
     from tqdm import tqdm
     
@@ -7098,7 +7347,13 @@ def _fit_rest_group(ix, fnu_corr, efnu_corr, izbest, zbest, zp, get_err, fitter,
                       dtype=ARRAY_DTYPE)
     
     # Valid objects to fit in this chunk
-    mask = (zbest > tempfilt.zgrid[0]) & (zbest < tempfilt.zgrid[-1])
+    mask = np.isfinite(zbest)
+    mask &= (zbest >= tempfilt.zgrid[0]) & (zbest <= tempfilt.zgrid[-1])
+    
+    if random_seed is not None:
+        seeds = _object_random_seeds(random_seed, ix, stream=1)
+    else:
+        seeds = None
     
     iterator = tqdm(range(NOBJ)) if threads == 0 else range(NOBJ)
     
@@ -7117,6 +7372,9 @@ def _fit_rest_group(ix, fnu_corr, efnu_corr, izbest, zbest, zp, get_err, fitter,
         
         A = tempfilt(z)   
         iz = izbest[iobj]
+        
+        if seeds is not None:
+            np.random.seed(seeds[iobj])
         
         for i in range(NREST):
             ## Grow uncertainties away from RF band
@@ -7437,9 +7695,13 @@ def template_lsq(fnu_i, efnu_i, Ain, TEFz, zp, ndraws, fitter, renorm_t, hess_th
 
     return chi2_i, coeffs_i, fmodel, coeffs_draw
 
-def _fit_rest_group_numba(ix, fnu_corr, efnu_corr, izbest, zbest, zp, renorm_t, hess_threshold, tempfilt, ARRAY_DTYPE, rf_tempfilt, percentile_sigma_multipliers, rf_lc, pivot, pad_width, max_err, threads=0):
+def _fit_rest_group_numba(ix, fnu_corr, efnu_corr, izbest, zbest, zp, renorm_t, hess_threshold, tempfilt, ARRAY_DTYPE, rf_tempfilt, percentile_sigma_multipliers, rf_lc, pivot, pad_width, max_err, threads=0, random_seed=None):
     """
     Multiprocessing worker for numba-based rest-frame flux calculation.
+    
+    Objects with ``zgrid[0] <= zbest <= zgrid[-1]`` are fit.  The 
+    percentiles are analytic, so `random_seed` is not used (accepted for
+    call compatibility with `~eazy.photoz._fit_rest_group`).
     """
     from .numba_utils import _single_object_rest_fluxes_refit
     from tqdm import tqdm
@@ -7452,7 +7714,7 @@ def _fit_rest_group_numba(ix, fnu_corr, efnu_corr, izbest, zbest, zp, renorm_t, 
     
     for iobj in iterator:
         z = zbest[iobj]
-        if (z < tempfilt.zgrid[0]) | (z > tempfilt.zgrid[-1]) | (~np.isfinite(z)):
+        if (not np.isfinite(z)) or (z < tempfilt.zgrid[0]) or (z > tempfilt.zgrid[-1]):
             continue
             
         A = tempfilt(z)
@@ -7468,11 +7730,18 @@ def _fit_rest_group_numba(ix, fnu_corr, efnu_corr, izbest, zbest, zp, renorm_t, 
 
 def _fit_at_zbest_group_numba(ix, fnu_corr, efnu_corr, zbest, zp, ndraws,
                              fitter, renorm_t, hess_threshold,
-                             tempfilt, TEF, ARRAY_DTYPE, threads=0):
+                             tempfilt, TEF, ARRAY_DTYPE, threads=0,
+                             random_seed=None):
     """
     Multiprocessing worker for numba-based fit_at_zbest.
+    
+    Objects with ``zgrid[0] <= zbest <= zgrid[-1]`` are fit.  If 
+    `random_seed` is not None, numba's random state is seeded per object
+    from (`random_seed`, ``ix``) before its draws, as in 
+    `~eazy.photoz._fit_at_zbest_group`.
     """
-    from .numba_utils import _single_object_fit_at_zbest_numba
+    from .numba_utils import (_single_object_fit_at_zbest_numba, 
+                              seed_numba_rng)
     
     NOBJ = len(ix)
     NTEMP = tempfilt.NTEMP
@@ -7487,13 +7756,21 @@ def _fit_at_zbest_group_numba(ix, fnu_corr, efnu_corr, zbest, zp, ndraws,
     NDRAWS = int(ndraws)
     coeffs_draws = np.zeros((NOBJ, NDRAWS, NTEMP), dtype=ARRAY_DTYPE)
     
+    if (NDRAWS > 0) & (random_seed is not None):
+        seeds = _object_random_seeds(random_seed, ix)
+    else:
+        seeds = None
+        
     for iobj in range(NOBJ):
         z = zbest[iobj]
-        if (z < tempfilt.zgrid[0]) or (z > tempfilt.zgrid[-1]) or not np.isfinite(z):
+        if (not np.isfinite(z)) or (z < tempfilt.zgrid[0]) or (z > tempfilt.zgrid[-1]):
             continue
             
         A = tempfilt(z)
         TEFz = TEF(z)
+        
+        if seeds is not None:
+            seed_numba_rng(int(seeds[iobj]))
         
         chi2, coeffs, fmod, efmod, cdraws = _single_object_fit_at_zbest_numba(
             fnu_corr[iobj,:], efnu_corr[iobj,:], A, TEFz, zp, NDRAWS,

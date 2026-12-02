@@ -834,9 +834,15 @@ class PhotoZ(object):
         
         #print(self.flux_columns, self.fnu.shape)
         
+        # Masked entries (e.g., `~astropy.table.MaskedColumn`) are missing
+        masked = np.zeros((self.NOBJ, self.NFILT), dtype=bool)
+        
         for i in range(self.NFILT):
             self.fnu[:,i] = self.cat[self.flux_columns[i]]*1
             efnu[:,i] = self.cat[self.err_columns[i]]*1
+            masked[:,i] = (np.ma.getmaskarray(self.cat[self.flux_columns[i]])
+                         | np.ma.getmaskarray(self.cat[self.err_columns[i]]))
+            
             if self.err_columns[i] in self.translate.error:
                 #print('x', efnu[:,i].shape, self.translate.error[self.err_columns[i]], self.err_columns[i])
                 efnu[:,i] *= self.translate.error[self.err_columns[i]]
@@ -847,19 +853,29 @@ class PhotoZ(object):
                            'photometry in linear flux density units!',
                             AstropyUserWarning)
             
-            neg_values = (self.fnu < 0) | (efnu < 0)
+            # Negative, >= 90 (e.g., 99 for non-detections) or non-finite 
+            # magnitudes or uncertainties are missing data
+            with np.errstate(invalid='ignore'):
+                neg_values = (self.fnu < 0) | (efnu < 0)
+                neg_values |= (self.fnu >= 90) | (efnu >= 90)
+                
+            neg_values |= ~np.isfinite(self.fnu) | ~np.isfinite(efnu)
             
             with warnings.catch_warnings():
                 warnings.simplefilter('ignore', AstropyWarning)
                 
-                fluxes = 10**(-0.4*(self.fnu - self.param['PRIOR_ABZP']))
-                unc = np.log(10)/2.5 * efnu * fluxes
+                with np.errstate(invalid='ignore', over='ignore'):
+                    fluxes = 10**(-0.4*(self.fnu - self.param['PRIOR_ABZP']))
+                    unc = np.log(10)/2.5 * efnu * fluxes
                 
-            fluxes[neg_values] = self.fnu[neg_values]
-            unc[neg_values] = efnu[neg_values]
+            fluxes[neg_values] = self.param['NOT_OBS_THRESHOLD'] - 9
+            unc[neg_values] = self.param['NOT_OBS_THRESHOLD'] - 9
             
             self.fnu = fluxes
             efnu = unc
+        
+        self.fnu[masked] = self.param['NOT_OBS_THRESHOLD'] - 9
+        efnu[masked] = self.param['NOT_OBS_THRESHOLD'] - 9
             
         self.efnu_orig = efnu*1.
         

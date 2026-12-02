@@ -185,6 +185,14 @@ class EazyParam(object):
             if self[k] <= 0:
                 raise ValueError(f"{k} ({self[k]}) must be > 0")
 
+        # Minimum number of valid bands required to fit an object
+        if "N_MIN_COLORS" in self.params:
+            n_min = int(self.params["N_MIN_COLORS"])
+            if n_min < 1:
+                raise ValueError(f"N_MIN_COLORS ({n_min}) must be >= 1")
+
+            self.params["N_MIN_COLORS"] = n_min
+
     @property
     def kwargs(self):
         """

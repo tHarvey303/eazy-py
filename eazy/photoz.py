@@ -61,6 +61,7 @@ class PhotoZ(object):
     ZML_WITH_BETA_PRIOR = None
     ZPHOT_AT_ZSPEC = None
     ZPHOT_USER = None
+    _apply_prior_warned = False
     
     def __init__(self, param_file=None, translate_file=None, zeropoint_file=None, load_prior=True, load_products=False, params={}, n_proc=0, cosmology=None, compute_tef_lnp=True, tempfilt=None, tempfilt_data=None, random_seed=0, random_draws=100, **kwargs):
         """
@@ -266,10 +267,20 @@ class PhotoZ(object):
         self.param = param.read_param_file(param_file, verbose=True)
         self.translate = param.TranslateFile(translate_file)
         
+        # Parameter lookups are upper case, so store the keys that way
+        upper_keys = {}
         for key in params:
-            self.param.params[key] = params[key]
+            ukey = key.upper()
+            if ukey in upper_keys:
+                msg = (f'params keys {upper_keys[ukey]!r} and {key!r} both '
+                       f'set {ukey}; using {key!r} = {params[key]!r}')
+                warnings.warn(msg, AstropyUserWarning)
+
+            upper_keys[ukey] = key
+            self.param[key] = params[key]
         
         self.param.verify_params()
+        self._warn_unused_params()
 
         ### Read templates
         self.templates = templates_module.read_templates_file(
@@ -366,6 +377,39 @@ class PhotoZ(object):
         ### Load previously-generated products?
         if load_products:
             self.load_products(**kwargs)
+
+
+    # Parameters that are read but have no effect in eazy-py
+    UNUSED_PARAMS = ['CHI2_SCALE', 'TEMPLATE_COMBOS', 'Z_COLUMN', 
+                     'USE_ZSPEC_FOR_REST']
+
+    def _warn_unused_params(self):
+        """
+        Warn if a parameter that eazy-py does not use (`UNUSED_PARAMS`) is 
+        set to something other than the value in 
+        ``eazy/data/zphot.param.default``
+        """
+        defaults = param.EazyParam(None, verbose=False)
+        for k in self.UNUSED_PARAMS:
+            if (k not in self.param.params) | (k not in defaults.params):
+                continue
+            
+            value, default = self.param.params[k], defaults.params[k]
+            try:
+                same = float(value) == float(default)
+            except (TypeError, ValueError):
+                same = str(value).strip().lower() == str(default).lower()
+                if (not same) & (k == 'USE_ZSPEC_FOR_REST'):
+                    same = ((value in utils.TRUE_VALUES) == 
+                            (default in utils.TRUE_VALUES))
+                elif (not same) & (k == 'TEMPLATE_COMBOS'):
+                    # 'a' and 99 both mean all templates simultaneously
+                    same = str(value).strip().lower() in ['a', '99']
+                    
+            if not same:
+                msg = (f'Parameter {k} = {value} (default {default}) is not '
+                       'used by eazy-py and has no effect')
+                warnings.warn(msg, AstropyUserWarning)
 
 
     @property 
@@ -1603,6 +1647,16 @@ class PhotoZ(object):
         import time
         import multiprocessing as mp
         
+        # The prior is controlled by the `prior` argument, not APPLY_PRIOR
+        apply_prior = self.param.params.get('APPLY_PRIOR', None)
+        if ((apply_prior is not None) & (not self._apply_prior_warned) &
+            ((apply_prior in utils.TRUE_VALUES) != bool(prior))):
+            msg = (f"fit_catalog: prior={prior} but APPLY_PRIOR = "
+                   f"{apply_prior}.  The `prior` argument "
+                   "controls the prior; APPLY_PRIOR is ignored.")
+            warnings.warn(msg, AstropyUserWarning)
+            self._apply_prior_warned = True
+            
         if 'selection' in kwargs:
             idx = kwargs['selection']
             

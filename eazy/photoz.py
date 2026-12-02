@@ -61,6 +61,7 @@ class PhotoZ(object):
     ZML_WITH_BETA_PRIOR = None
     ZPHOT_AT_ZSPEC = None
     ZPHOT_USER = None
+    _apply_prior_warned = False
     
     def __init__(self, param_file=None, translate_file=None, zeropoint_file=None, load_prior=True, load_products=False, params={}, n_proc=0, cosmology=None, compute_tef_lnp=True, tempfilt=None, tempfilt_data=None, random_seed=0, random_draws=100, **kwargs):
         """
@@ -266,10 +267,20 @@ class PhotoZ(object):
         self.param = param.read_param_file(param_file, verbose=True)
         self.translate = param.TranslateFile(translate_file)
         
+        # Parameter lookups are upper case, so store the keys that way
+        upper_keys = {}
         for key in params:
-            self.param.params[key] = params[key]
+            ukey = key.upper()
+            if ukey in upper_keys:
+                msg = (f'params keys {upper_keys[ukey]!r} and {key!r} both '
+                       f'set {ukey}; using {key!r} = {params[key]!r}')
+                warnings.warn(msg, AstropyUserWarning)
+
+            upper_keys[ukey] = key
+            self.param[key] = params[key]
         
         self.param.verify_params()
+        self._warn_unused_params()
 
         ### Read templates
         self.templates = templates_module.read_templates_file(
@@ -307,6 +318,10 @@ class PhotoZ(object):
         self.idx = np.arange(self.NOBJ, dtype=int)
         self.zp = np.ones(self.NFILT)
         
+        # Read the zeropoints before the prior, which uses fnu*zp
+        if zeropoint_file is not None:
+            self.read_zeropoint(zeropoint_file)
+        
         ### Read prior file
         self.full_logprior = np.zeros((self.NOBJ, self.NZ), 
                                   dtype=self.ARRAY_DTYPE)
@@ -318,11 +333,6 @@ class PhotoZ(object):
         
         self.lnp_beta = self.lnp*0.
         
-        if zeropoint_file is not None:
-            self.read_zeropoint(zeropoint_file)
-        else:
-            self.zp = self.f_numbers*0+1.
-            
         self.lnpmax = np.zeros(self.NOBJ, dtype=self.ARRAY_DTYPE)
         self.zml = None
         self.zbest = np.zeros_like(self.lnpmax)
@@ -366,6 +376,39 @@ class PhotoZ(object):
         ### Load previously-generated products?
         if load_products:
             self.load_products(**kwargs)
+
+
+    # Parameters that are read but have no effect in eazy-py
+    UNUSED_PARAMS = ['CHI2_SCALE', 'TEMPLATE_COMBOS', 'Z_COLUMN', 
+                     'USE_ZSPEC_FOR_REST']
+
+    def _warn_unused_params(self):
+        """
+        Warn if a parameter that eazy-py does not use (`UNUSED_PARAMS`) is 
+        set to something other than the value in 
+        ``eazy/data/zphot.param.default``
+        """
+        defaults = param.EazyParam(None, verbose=False)
+        for k in self.UNUSED_PARAMS:
+            if (k not in self.param.params) | (k not in defaults.params):
+                continue
+            
+            value, default = self.param.params[k], defaults.params[k]
+            try:
+                same = float(value) == float(default)
+            except (TypeError, ValueError):
+                same = str(value).strip().lower() == str(default).lower()
+                if (not same) & (k == 'USE_ZSPEC_FOR_REST'):
+                    same = ((value in utils.TRUE_VALUES) == 
+                            (default in utils.TRUE_VALUES))
+                elif (not same) & (k == 'TEMPLATE_COMBOS'):
+                    # 'a' and 99 both mean all templates simultaneously
+                    same = str(value).strip().lower() in ['a', '99']
+                    
+            if not same:
+                msg = (f'Parameter {k} = {value} (default {default}) is not '
+                       'used by eazy-py and has no effect')
+                warnings.warn(msg, AstropyUserWarning)
 
 
     @property 
@@ -720,19 +763,46 @@ class PhotoZ(object):
                     # Has character at the end
                     f_number = int(fcol[1:-1])
                     
-                for ke in self.translate.trans:
-                    #if self.translate.trans[ke] == 'E{0}'.format(f_number):
-                    if self.translate.trans[ke] == fcol.replace('F','E'):
-                        break
-                                 
-                if (k in self.cat.colnames) & (ke in self.cat.colnames):
-                    self.filters.append(self.RES[f_number])
-                    self.flux_columns.append(k)
-                    self.err_columns.append(ke)
-                    self.f_numbers.append(f_number)
-                    msg = '{0} {1} ({2:3d}): {3}'
-                    print(msg.format(k, ke, f_number, 
-                                     self.filters[-1].name.split()[0]))
+                if k not in self.cat.colnames:
+                    continue
+                
+                # Error column: translate entry E<n> matching this F<n>,
+                # required to be unique among the catalog columns
+                ecode = 'E' + fcol[1:]
+                err_keys = [ke for ke in self.translate.trans
+                            if self.translate.trans[ke] == ecode]
+                
+                if len(err_keys) == 0:
+                    msg = (f'Translate file has no {ecode} entry for the '
+                           f'flux column {k} ({fcol})')
+                    raise ValueError(msg)
+                
+                err_keys = [ke for ke in err_keys if ke in self.cat.colnames]
+                if len(err_keys) == 0:
+                    msg = (f'Error column for {k} ({ecode}) not found in the '
+                           'catalog, skipping it')
+                    warnings.warn(msg, AstropyUserWarning)
+                    continue
+                
+                flux_keys = [kf for kf in self.translate.trans
+                             if (self.translate.trans[kf] == fcol) & 
+                                (kf in self.cat.colnames)]
+                
+                if (len(err_keys) > 1) | (len(flux_keys) > 1):
+                    msg = (f'Ambiguous translation: catalog columns '
+                           f'{flux_keys} are all {fcol} and {err_keys} are '
+                           f'all {ecode}.  Give each flux/error pair its own '
+                           'code (e.g., F413a / E413a).')
+                    raise ValueError(msg)
+                
+                ke = err_keys[0]
+                self.filters.append(self.RES[f_number])
+                self.flux_columns.append(k)
+                self.err_columns.append(ke)
+                self.f_numbers.append(f_number)
+                msg = '{0} {1} ({2:3d}): {3}'
+                print(msg.format(k, ke, f_number, 
+                                 self.filters[-1].name.split()[0]))
                         
         self.f_numbers = np.array(self.f_numbers)
         if len(self.f_numbers) == 0:
@@ -764,9 +834,15 @@ class PhotoZ(object):
         
         #print(self.flux_columns, self.fnu.shape)
         
+        # Masked entries (e.g., `~astropy.table.MaskedColumn`) are missing
+        masked = np.zeros((self.NOBJ, self.NFILT), dtype=bool)
+        
         for i in range(self.NFILT):
             self.fnu[:,i] = self.cat[self.flux_columns[i]]*1
             efnu[:,i] = self.cat[self.err_columns[i]]*1
+            masked[:,i] = (np.ma.getmaskarray(self.cat[self.flux_columns[i]])
+                         | np.ma.getmaskarray(self.cat[self.err_columns[i]]))
+            
             if self.err_columns[i] in self.translate.error:
                 #print('x', efnu[:,i].shape, self.translate.error[self.err_columns[i]], self.err_columns[i])
                 efnu[:,i] *= self.translate.error[self.err_columns[i]]
@@ -777,19 +853,29 @@ class PhotoZ(object):
                            'photometry in linear flux density units!',
                             AstropyUserWarning)
             
-            neg_values = (self.fnu < 0) | (efnu < 0)
+            # Negative, >= 90 (e.g., 99 for non-detections) or non-finite 
+            # magnitudes or uncertainties are missing data
+            with np.errstate(invalid='ignore'):
+                neg_values = (self.fnu < 0) | (efnu < 0)
+                neg_values |= (self.fnu >= 90) | (efnu >= 90)
+                
+            neg_values |= ~np.isfinite(self.fnu) | ~np.isfinite(efnu)
             
             with warnings.catch_warnings():
                 warnings.simplefilter('ignore', AstropyWarning)
                 
-                fluxes = 10**(-0.4*(self.fnu - self.param['PRIOR_ABZP']))
-                unc = np.log(10)/2.5 * efnu * fluxes
+                with np.errstate(invalid='ignore', over='ignore'):
+                    fluxes = 10**(-0.4*(self.fnu - self.param['PRIOR_ABZP']))
+                    unc = np.log(10)/2.5 * efnu * fluxes
                 
-            fluxes[neg_values] = self.fnu[neg_values]
-            unc[neg_values] = efnu[neg_values]
+            fluxes[neg_values] = self.param['NOT_OBS_THRESHOLD'] - 9
+            unc[neg_values] = self.param['NOT_OBS_THRESHOLD'] - 9
             
             self.fnu = fluxes
             efnu = unc
+        
+        self.fnu[masked] = self.param['NOT_OBS_THRESHOLD'] - 9
+        efnu[masked] = self.param['NOT_OBS_THRESHOLD'] - 9
             
         self.efnu_orig = efnu*1.
         
@@ -817,6 +903,10 @@ class PhotoZ(object):
         file and ``scale`` is *multiplied* to the fluxes and uncertainties
         of that filter.
         
+        If the apparent magnitude prior has already been computed 
+        (`~eazy.photoz.PhotoZ.set_prior`), it is recomputed with the new 
+        zeropoints.
+        
         Parameters
         ----------
         zeropoint_file : str
@@ -835,6 +925,10 @@ class PhotoZ(object):
             else:
                 warnings.warn(f'Filter {fnum} in {zeropoint_file} not ' + 
                                'in the filter list', AstropyUserWarning)
+        
+        # The prior magnitude depends on zp
+        if hasattr(self, 'prior_mags'):
+            self.set_prior(verbose=False)
 
     
     def make_csv_catalog(self, include_zeropoints=True, scale_to_ujy=True):
@@ -949,9 +1043,15 @@ class PhotoZ(object):
         # lnP term for TEF
         if compute_tef_lnp:
             self.compute_tef_lnp(in_place=True)
+        elif np.any(self.TEFgrid > 0):
+            msg = ('The template error function is nonzero (TEMP_ERR_A2 = '
+                   f"{self.param['TEMP_ERR_A2']}) but compute_tef_lnp=False: "
+                   'the likelihood lacks the -0.5*sum(log(var)) term of the '
+                   'TEF, so P(z) favours redshifts where the TEF is large.')
+            warnings.warn(msg, AstropyUserWarning)
 
 
-    def set_sys_err(self, positive=True, in_place=True):
+    def set_sys_err(self, positive=True, in_place=True, update_tef_lnp=True):
         r"""
         Include systematic error in uncertainties from `param['SYS_ERR']`.
         
@@ -962,12 +1062,20 @@ class PhotoZ(object):
         
         in_place : bool
             Set `efnu` attribute.  Or if False, return array as below.
+        
+        update_tef_lnp : bool
+            If `in_place` and the `tef_lnp` attribute exists, recompute it 
+            with the new `efnu` (`~eazy.photoz.PhotoZ.compute_tef_lnp`).
             
         Returns
         -------
         efnu : array            
             Full uncertainty: 
             :math:`\mathrm{efnu}^2 = \mathrm{efnu\_orig}^2 + (\mathrm{SYS\_ERR}*\mathrm{fnu})^2`
+            
+            Entries that are missing (``efnu_orig <= 0`` or not finite, or
+            ``ok_data = False`` once that has been set) are set to 
+            ``NOT_OBS_THRESHOLD - 9``.
         
         """
         if positive:
@@ -977,11 +1085,24 @@ class PhotoZ(object):
             efnu = np.sqrt(self.efnu_orig**2 + 
                             (self.param['SYS_ERR']*self.fnu)**2)
         
+        # Keep missing data masked: the square would make negative 
+        # placeholder uncertainties positive.  Catalog uncertainties <= 0
+        # or not finite mean missing data (`set_ok_data`).
+        with np.errstate(invalid='ignore'):
+            missing = ~(self.efnu_orig > 0)
+            
+        if hasattr(self, 'ok_data'):
+            missing |= ~self.ok_data
+            
+        efnu[missing] = self.param['NOT_OBS_THRESHOLD'] - 9
+            
         if self.param['VERBOSITY'] > 0:
             print(f"Set sys_err = {self.param['SYS_ERR']:.02f} (positive={positive})")
             
         if in_place:
             self.efnu = efnu.astype(self.ARRAY_DTYPE)
+            if update_tef_lnp & hasattr(self, 'tef_lnp'):
+                self.compute_tef_lnp(in_place=True)
         else:
             return efnu.astype(self.ARRAY_DTYPE)
 
@@ -1039,7 +1160,7 @@ class PhotoZ(object):
         self.trdz = utils.trapz_dx(self.zgrid)
 
 
-    def prior_beta(self, w1=1350, w2=1800, dw=100, sample=None, width_params={'k':-5, 'z_split':4, 'sigma0':20, 'sigma1':0.5, 'center':-1.5}):
+    def prior_beta(self, w1=1350, w2=1800, dw=100, sample=None, width_params=None):
         """
         Prior on UV slope β to disfavor red low-z galaxies put at z>4 with 
         unphysically-red colors.
@@ -1105,8 +1226,9 @@ class PhotoZ(object):
             Boolean or index array for computing only a subset of objects in
             the catalog
         
-        width_params : dict
-            Parameters of the prior 
+        width_params : dict, None
+            Parameters of the prior, which update the defaults 
+            ``{'k':-5, 'z_split':4, 'sigma0':20, 'sigma1':0.5, 'center':-1.5}``
         
         Returns
         -------
@@ -1139,9 +1261,10 @@ class PhotoZ(object):
         
         # Width of beta distribution, logistic
         #k = -5
-        wi = {'k':-5, 'z_split':4, 'sigma0':100, 'sigma1':1, 'center':-1.5}
-        for k in width_params:
-            wi[k] = width_params[k]
+        wi = {'k':-5, 'z_split':4, 'sigma0':20, 'sigma1':0.5, 'center':-1.5}
+        if width_params is not None:
+            for k in width_params:
+                wi[k] = width_params[k]
             
         sigma_z = 1./(1+np.exp(-wi['k']*(self.zgrid - wi['z_split']))) 
         sigma_z = sigma_z*wi['sigma0'] + wi['sigma1']
@@ -1235,6 +1358,19 @@ class PhotoZ(object):
         
         prior_mags = np.asarray(prior_header.split()[2:],dtype=float)
         NZ = len(zgrid)
+        
+        # Prior is zero outside the file's z range, i.e. only the floor.
+        # The tolerance allows for float32 rounding of the z grid.
+        prior_zr = (prior_raw[0,0], prior_raw[-1,0])
+        ztol = 1.e-5*(1 + np.asarray(zgrid))
+        outside = (zgrid < prior_zr[0] - ztol) | (zgrid > prior_zr[1] + ztol)
+        if outside.sum() > 0:
+            msg = (f'Prior file {prior_file} covers z = {prior_zr[0]:.3f} - '
+                   f'{prior_zr[1]:.3f} but the redshift grid spans '
+                   f'{np.min(zgrid):.3f} - {np.max(zgrid):.3f}: the prior is '
+                   f'set to the floor value at {outside.sum()} grid points')
+            warnings.warn(msg, AstropyUserWarning)
+            
         prior_data = np.zeros((NZ, len(prior_mags)))
                                    
         for i in range(prior_data.shape[1]):
@@ -1283,6 +1419,13 @@ class PhotoZ(object):
         Sets `prior_mags`, `prior_data`, `prior_mag_cat`, `full_logprior`
         attributes
         
+        The prior magnitude is computed from ``fnu * ext_redden * zp`` of 
+        the ``PRIOR_FILTER`` band, i.e. the same flux densities used in the
+        fit, with the `zp` and `ext_redden` values **at the time of the 
+        call**.  `~eazy.photoz.PhotoZ.read_zeropoint` calls this again, but 
+        if `zp` is changed directly (e.g., ``ez.zp = ...``), call 
+        `set_prior` again to update the prior.
+        
         """
         if not os.path.exists(self.param['PRIOR_FILE']):
             msg = 'PRIOR_FILE ({0}) not found!'
@@ -1317,7 +1460,11 @@ class PhotoZ(object):
             ix = np.arange(self.NFILT) == ix
         else:
             ix = self.f_numbers == int(self.param['PRIOR_FILTER'])
-            
+        
+        # Reset in case this is called again
+        self.full_logprior = np.zeros((self.NOBJ, self.NZ), 
+                                      dtype=self.ARRAY_DTYPE)
+        
         if ix.sum() == 0:
             msg = 'PRIOR_FILTER ({0}) not found in the catalog!'
             warnings.warn(msg.format(self.param['PRIOR_FILTER']), 
@@ -1326,8 +1473,15 @@ class PhotoZ(object):
             self.prior_mag_cat = np.zeros(self.NOBJ, dtype=self.ARRAY_DTYPE)-1
             
         else:
-            self.prior_mag_cat = self.param['PRIOR_ABZP'] 
-            self.prior_mag_cat += -2.5*np.log10(np.squeeze(self.fnu[:,ix]))
+            # Same fluxes as in the fit.  First column if PRIOR_FILTER 
+            # appears more than once; scalar ix keeps 1D shape for NOBJ=1
+            ix = np.where(ix)[0][0]
+            fnu_scl = (self.ext_redden*self.zp)[ix]
+            fnu_prior = (self.fnu[:,ix]*fnu_scl).astype(self.fnu.dtype)
+            with np.errstate(invalid='ignore', divide='ignore'):
+                self.prior_mag_cat = (self.param['PRIOR_ABZP'] 
+                                      - 2.5*np.log10(fnu_prior))
+                                      
             self.prior_mag_cat[~np.isfinite(self.prior_mag_cat)] = -1
             
             for i in range(self.NOBJ):
@@ -1603,6 +1757,16 @@ class PhotoZ(object):
         import time
         import multiprocessing as mp
         
+        # The prior is controlled by the `prior` argument, not APPLY_PRIOR
+        apply_prior = self.param.params.get('APPLY_PRIOR', None)
+        if ((apply_prior is not None) & (not self._apply_prior_warned) &
+            ((apply_prior in utils.TRUE_VALUES) != bool(prior))):
+            msg = (f"fit_catalog: prior={prior} but APPLY_PRIOR = "
+                   f"{apply_prior}.  The `prior` argument "
+                   "controls the prior; APPLY_PRIOR is ignored.")
+            warnings.warn(msg, AstropyUserWarning)
+            self._apply_prior_warned = True
+            
         if 'selection' in kwargs:
             idx = kwargs['selection']
             
@@ -1867,7 +2031,7 @@ class PhotoZ(object):
             self.ZPHOT_USER = True
             
         if ((self.param['FIX_ZSPEC'] in utils.TRUE_VALUES) & 
-            ('z_spec' in self.cat.colnames)):
+            (self.fixed_cols.get('z_spec', None) in self.cat.colnames)):
             has_zsp = self.ZSPEC > self.zgrid[0]
             self.zbest[has_zsp] = self.ZSPEC[has_zsp]
             self.ZPHOT_AT_ZSPEC = True
@@ -1968,10 +2132,11 @@ class PhotoZ(object):
         if verbose:
             print('`error_residuals`: force uncertainties to match residuals')
             
-        self.set_sys_err(positive=True, in_place=True)
+        self.set_sys_err(positive=True, in_place=True, update_tef_lnp=False)
 
-        # residual
-        r = np.abs(self.fmodel - self.fnu*self.ext_redden*self.zp)
+        # residual in the units of fnu, efnu, i.e. without ext_redden*zp, 
+        # which the fit applies to both
+        r = np.abs(self.fmodel/(self.ext_redden*self.zp) - self.fnu)
         
         # Update where residual larger than uncertainty
         upd = (self.efnu > 0) & (self.fnu > self.param['NOT_OBS_THRESHOLD'])
@@ -1981,6 +2146,9 @@ class PhotoZ(object):
         self.error_residuals_update = upd
         
         self.efnu[upd] = r[upd]/level #np.sqrt(var_new[upd])
+        
+        if hasattr(self, 'tef_lnp'):
+            self.compute_tef_lnp(in_place=True)
 
 
     def _check_uncertainties(self, apply_correction=False):
@@ -2249,11 +2417,13 @@ class PhotoZ(object):
 
         idx = self.idx[valid]
 
-        ## Full variance
+        ## Full variance, as in the fit: catalog errors plus SYS_ERR and TEF
+        ## terms on positive fluxes (efnu already includes SYS_ERR)
         teff_err = self.TEF(np.maximum(self.zbest[:,None], self.zgrid[1]))         
-        var = fnu_i**2*(self.param.params['SYS_ERR']**2 + teff_err**2)
-        var += (self.efnu*self.ext_redden*self.zp)**2
-        var *= self.ok_data
+        var = np.maximum(fnu_i, 0.)**2*(self.param.params['SYS_ERR']**2 + 
+                                         teff_err**2)
+        var += (self.efnu_orig*self.ext_redden*self.zp)**2
+        var = np.where(self.ok_data, var, 0.)
         inv_sig = 1/np.sqrt(var)
         del(var)
 
@@ -2349,7 +2519,6 @@ class PhotoZ(object):
 
                 # Fit spline
                 _yi = (fnu_i[clip][so] - fmodel*corr)*inv_sig[clip][so]
-                print('inputs for lstsq: ', np.nansum(_As), np.sum(_yi), np.sum(fmodel), np.sum(corr))
                 _res = np.linalg.lstsq((_As*fmodel*corr).T, _yi, rcond=None)
 
                 scorr_i = _A[:,self.NFILT:][:,nzs].dot(_res[0])
@@ -2504,10 +2673,19 @@ class PhotoZ(object):
         fig.tight_layout(pad=0.1)
 
         # update zeropoints in self.zp
+        # Multiplicative update relative to the reference filter, only for
+        # bands with measured residuals.  Other bands keep their zp.
         if update_zeropoints:
-            ref_ix = self.f_numbers == ref_filter
-            self.zp /= self.zp_delta/self.zp_delta[ref_ix]
-            self.zp[self.zp_delta == 1] = 1.
+            measured = np.array([(xpc == i).sum() > 0 for i in 
+                                 range(self.NFILT)])
+            measured &= ~np.isin(self.flux_columns, skip_filters)
+            
+            if ref_filter is None:
+                delta_ref = 1.
+            else:
+                delta_ref = self.zp_delta[self.f_numbers == ref_filter][0]
+                
+            self.zp[measured] /= self.zp_delta[measured]/delta_ref
 
         # corrected templates
         if update_templates:
@@ -6008,11 +6186,14 @@ calculations.
         Parameters
         ----------
         filter_mask : bool array
-            Optional mask array for a subset of the available filters to include
+            Optional mask array (NFILT) for a subset of the available filters 
+            to include.  A filter is used only if it is True here **and** its
+            pivot wavelength is inside `wave_lim`.
         
         wave_lim : (float, float)
             Only include filters with pivot wavelengths in this range available for
-            the stellar templates
+            the stellar templates.  Note that the default upper limit of 4 um
+            excludes IRAC ch2 (4.5 um).
         
         apply_extcorr : bool
             Apply the MW extinction correction before fitting the templates.  This
@@ -6020,7 +6201,11 @@ calculations.
             not subject to the full extinction used for extragalactic sources
         
         sys_err : float
-            Explicit systematic uncertainty to use, other than ``params['SYS_ERR']``
+            Explicit systematic uncertainty to use instead of 
+            ``params['SYS_ERR']``.  The variance is 
+            ``(efnu_orig**2 + (sys_err*max(fnu, 0))**2) * (ext_redden*zp)**2``,
+            i.e. the same error model as the galaxy fit (without the template
+            error function), and the data are ``fnu*ext_redden*zp``.
         
         stars : list
             List of templates to fit
@@ -6052,10 +6237,13 @@ calculations.
                 - ``star_chi2`` : (NOBJ, NSTAR) chi-squared of the star template fits
                 - ``star_min_ix`` : (NOBJ) Index of the template list at star_min_chi2
                 - ``star_min_chi2`` : (NOBJ) Minimum chi-squared of the template fits
-                - ``star_min_chinu``: (NOBJ) ``star_min_chi2 / (nusefilt - 1)``
+                - ``star_min_chinu``: (NOBJ) ``star_min_chi2 / (N - 1)``, 
+                                      where ``N`` is the number of bands used
+                                      in the stellar fit (NaN for N <= 1)
                 - ``star_gal_chi2``: (NOBJ) chi-squared of the best-fitting galaxy model
                                      with the same uncertainty weights as the stellar 
-                                     template fit
+                                     template fit.  NaN for objects without a 
+                                     galaxy fit (``fmodel`` all zero).
 
         """
         if stars is None:
@@ -6098,71 +6286,64 @@ calculations.
 
         # Least squares normalization of stellar templates
         if subset is None:
-
-            if sys_err is None:
-                _wht = 1/(self.efnu**2+(self.param.params['SYS_ERR']*self.fnu)**2)
-            else:
-                _wht = 1/(self.efnu**2+(sys_err*self.fnu)**2)
-        
-            _wht /= self.zp**2
-            _wht[(~self.ok_data) | (self.efnu <= 0)] = 0
-
+            sl = slice(None)
         else:
-            if sys_err is None:
-                _wht = 1.0/(
-                    self.efnu[subset,:]**2 
-                    + (self.param.params['SYS_ERR'] * self.fnu[subset,:])**2
-                )
-            else:
-                _wht = 1.0 / (
-                    self.efnu[subset,:]**2 + (sys_err * self.fnu[subset,:])**2
-                )
+            sl = subset
         
-            _wht /= self.zp**2
-            _wht[(~self.ok_data[subset,:]) | (self.efnu[subset,:] <= 0)] = 0
-            
+        fnu = self.fnu[sl,:]
+        efnu_orig = self.efnu_orig[sl,:]
+        ok_data = self.ok_data[sl,:]
+        
+        # Fit in the same flux space as the galaxy fit: fnu*ext_redden*zp
+        scl = self.ext_redden*self.zp
+        fnu_corr = fnu*scl
+        
+        # Variance from the catalog uncertainties with a single systematic
+        # term applied to positive fluxes, as in `set_sys_err`
+        if sys_err is None:
+            sys_err = self.param.params['SYS_ERR']
+        
+        with np.errstate(invalid='ignore', divide='ignore', over='ignore'):
+            var = efnu_orig**2 + (sys_err*np.maximum(fnu, 0.))**2
+            var *= scl**2
+            ok = ok_data & (efnu_orig > 0) & np.isfinite(var) & (var > 0)
+            _wht = np.zeros(var.shape)
+            _wht[ok] = 1./var[ok]
+        
+        # Filters to use: inside wave_lim and True in filter_mask
         clip_filter = (self.pivot < wave_lim[0]) | (self.pivot > wave_lim[1])
         if filter_mask is not None:
-             clip_filter &= filter_mask
+            clip_filter |= ~np.asarray(filter_mask, dtype=bool)
              
         _wht[:, clip_filter] = 0
-            
-        if subset is None:
-            _num = np.dot(self.fnu * self.zp * _wht, self.star_flux)
-        else:
-            _num = np.dot(self.fnu[subset,:] * self.zp * _wht, self.star_flux)
-            
+        fnu_corr = np.where(_wht > 0, fnu_corr, 0.)
+        
+        _num = np.dot(fnu_corr * _wht, self.star_flux)
         _den= np.dot(1*_wht, self.star_flux**2)
-        _den[_den == 0] = 0
-        star_tnorm = _num/_den
+        with np.errstate(invalid='ignore', divide='ignore'):
+            star_tnorm = _num/_den
         
         # Chi-squared
         star_chi2 = np.zeros(star_tnorm.shape, dtype=np.float32)
         for i in range(self.NSTAR):
             _m = star_tnorm[:,i:i+1]*self.star_flux[:,i]
-            if subset is None:
-                star_chi2[:,i] = (
-                    (self.fnu * self.zp - _m)**2 * _wht
-                ).sum(axis=1)
-            else:
-                star_chi2[:,i] = (
-                    (self.fnu[subset,:] * self.zp - _m)**2 * _wht
-                ).sum(axis=1)
+            star_chi2[:,i] = ((fnu_corr - _m)**2 * _wht).sum(axis=1)
         
         # "Best" stellar template
         star_min_ix = np.argmin(star_chi2, axis=1)
         star_min_chi2 = star_chi2.min(axis=1)
         
-        if subset is None:
-            star_min_chinu = star_min_chi2 / (self.nusefilt - 1)
-            star_gal_chi2 = (
-                (self.fnu * self.zp - self.fmodel)**2 *_wht
-            ).sum(axis=1)
-        else:
-            star_min_chinu = star_min_chi2 / (self.nusefilt[subset] - 1)
-            star_gal_chi2 = (
-                (self.fnu[subset,:] * self.zp - self.fmodel[subset,:])**2 * _wht
-            ).sum(axis=1)
+        # Degrees of freedom from the bands actually used
+        nuse = (_wht > 0).sum(axis=1)
+        with np.errstate(invalid='ignore', divide='ignore'):
+            star_min_chinu = star_min_chi2 / (nuse - 1)
+        
+        star_min_chinu[nuse <= 1] = np.nan
+        
+        # Galaxy model in the same space, only where there is a galaxy fit
+        fmodel = self.fmodel[sl,:]
+        star_gal_chi2 = ((fnu_corr - fmodel)**2 * _wht).sum(axis=1)
+        star_gal_chi2[~np.any(fmodel != 0, axis=1)] = np.nan
 
         if subset is None:
             # Set attributes

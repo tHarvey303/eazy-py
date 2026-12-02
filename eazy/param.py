@@ -11,7 +11,7 @@ def read_param_file(param_file=None, verbose=True):
     """
     Load a param file and add default parameters if any missing
     """
-    param = EazyParam(param_file, verbose=True)
+    param = EazyParam(param_file, verbose=verbose)
     if param_file is not None:
         # Read defaults
         defaults = EazyParam(None, verbose=False)
@@ -182,8 +182,16 @@ class EazyParam(object):
 
         # Positive nonzero
         for k in ["Z_STEP", "H0", "RF_PADDING"]:
-            if self[k] < 0:
+            if self[k] <= 0:
                 raise ValueError(f"{k} ({self[k]}) must be > 0")
+
+        # Minimum number of valid bands required to fit an object
+        if "N_MIN_COLORS" in self.params:
+            n_min = int(self.params["N_MIN_COLORS"])
+            if n_min < 1:
+                raise ValueError(f"N_MIN_COLORS ({n_min}) must be >= 1")
+
+            self.params["N_MIN_COLORS"] = n_min
 
     @property
     def kwargs(self):

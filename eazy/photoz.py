@@ -1164,15 +1164,32 @@ class PhotoZ(object):
         f1 = filters_code.FilterDefinition(wave=wx+w1, throughput=wy)
         f2 = filters_code.FilterDefinition(wave=wx+w2, throughput=wy)
         
-        y1 = [t.integrate_filter(f1, flam=True) for t in self.templates]
-        y2 = [t.integrate_filter(f2, flam=True) for t in self.templates]
         ln_beta_x = np.log([w1, w2])
-        beta_y = np.array([y1, y2]).T
         
         if sample is not None:
-            fit_beta_y = np.dot(self.fit_coeffs[sample,:,:], beta_y)
+            fit_coeffs = self.fit_coeffs[sample,:,:]
         else:
-            fit_beta_y = np.dot(self.fit_coeffs, beta_y)
+            fit_coeffs = self.fit_coeffs
+        
+        if np.all([t.NZ == 1 for t in self.templates]):
+            y1 = [t.integrate_filter(f1, flam=True) for t in self.templates]
+            y2 = [t.integrate_filter(f2, flam=True) for t in self.templates]
+            beta_y = np.array([y1, y2]).T
+            fit_beta_y = np.dot(fit_coeffs, beta_y)
+        else:
+            # Redshift-dependent templates: use the template slice(s) for 
+            # each zgrid redshift, with the same rule as `tempfilt`
+            rtype = self.tempfilt_redshift_type
+            beta_y = np.zeros((self.NZ, self.NTEMP, 2))
+            for i_t, t in enumerate(self.templates):
+                _y = np.array([[t.integrate_filter(f_j, flam=True, iz=k)
+                                for f_j in [f1, f2]] for k in range(t.NZ)])
+                lo, hi, frac = t.zindex_weights(self.zgrid, 
+                                                redshift_type=rtype)
+                beta_y[:,i_t,:] = (frac[:,None]*_y[lo,:] + 
+                                   (1-frac[:,None])*_y[hi,:])
+                
+            fit_beta_y = np.einsum('ijk,jkl->ijl', fit_coeffs, beta_y)
 
         ln_fit_beta_y = np.log(fit_beta_y)
         out_beta_y = (np.squeeze(np.diff(ln_fit_beta_y, axis=2)) / 

@@ -1057,8 +1057,9 @@ class PhotoZ(object):
             Full uncertainty: 
             :math:`\mathrm{efnu}^2 = \mathrm{efnu\_orig}^2 + (\mathrm{SYS\_ERR}*\mathrm{fnu})^2`
             
-            Entries that are missing (``ok_data = False``, once that has been
-            set) keep the ``NOT_OBS_THRESHOLD - 9`` value.
+            Entries that are missing (``efnu_orig <= 0`` or not finite, or
+            ``ok_data = False`` once that has been set) are set to 
+            ``NOT_OBS_THRESHOLD - 9``.
         
         """
         if positive:
@@ -1069,9 +1070,15 @@ class PhotoZ(object):
                             (self.param['SYS_ERR']*self.fnu)**2)
         
         # Keep missing data masked: the square would make negative 
-        # placeholder uncertainties positive
+        # placeholder uncertainties positive.  Catalog uncertainties <= 0
+        # or not finite mean missing data (`set_ok_data`).
+        with np.errstate(invalid='ignore'):
+            missing = ~(self.efnu_orig > 0)
+            
         if hasattr(self, 'ok_data'):
-            efnu[~self.ok_data] = self.param['NOT_OBS_THRESHOLD'] - 9
+            missing |= ~self.ok_data
+            
+        efnu[missing] = self.param['NOT_OBS_THRESHOLD'] - 9
             
         if self.param['VERBOSITY'] > 0:
             print(f"Set sys_err = {self.param['SYS_ERR']:.02f} (positive={positive})")

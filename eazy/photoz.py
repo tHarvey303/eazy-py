@@ -2374,11 +2374,13 @@ class PhotoZ(object):
 
         idx = self.idx[valid]
 
-        ## Full variance
+        ## Full variance, as in the fit: catalog errors plus SYS_ERR and TEF
+        ## terms on positive fluxes (efnu already includes SYS_ERR)
         teff_err = self.TEF(np.maximum(self.zbest[:,None], self.zgrid[1]))         
-        var = fnu_i**2*(self.param.params['SYS_ERR']**2 + teff_err**2)
-        var += (self.efnu*self.ext_redden*self.zp)**2
-        var *= self.ok_data
+        var = np.maximum(fnu_i, 0.)**2*(self.param.params['SYS_ERR']**2 + 
+                                         teff_err**2)
+        var += (self.efnu_orig*self.ext_redden*self.zp)**2
+        var = np.where(self.ok_data, var, 0.)
         inv_sig = 1/np.sqrt(var)
         del(var)
 
@@ -2628,10 +2630,19 @@ class PhotoZ(object):
         fig.tight_layout(pad=0.1)
 
         # update zeropoints in self.zp
+        # Multiplicative update relative to the reference filter, only for
+        # bands with measured residuals.  Other bands keep their zp.
         if update_zeropoints:
-            ref_ix = self.f_numbers == ref_filter
-            self.zp /= self.zp_delta/self.zp_delta[ref_ix]
-            self.zp[self.zp_delta == 1] = 1.
+            measured = np.array([(xpc == i).sum() > 0 for i in 
+                                 range(self.NFILT)])
+            measured &= ~np.isin(self.flux_columns, skip_filters)
+            
+            if ref_filter is None:
+                delta_ref = 1.
+            else:
+                delta_ref = self.zp_delta[self.f_numbers == ref_filter][0]
+                
+            self.zp[measured] /= self.zp_delta[measured]/delta_ref
 
         # corrected templates
         if update_templates:

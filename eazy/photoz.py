@@ -6351,8 +6351,7 @@ class TemplateGrid(object):
                 
                 for res in tqdm(jobs):
                     itemp, tf_i = res.get(timeout=MULTIPROCESSING_TIMEOUT)
-                    if verbose > 1:
-                        self.tempfilt[:,itemp,:] = tf_i        
+                    self.tempfilt[:,itemp,:] = tf_i        
             
                 if verbose > 1:
                     for itemp in range(self.NTEMP):

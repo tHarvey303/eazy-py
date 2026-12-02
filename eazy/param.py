@@ -11,7 +11,7 @@ def read_param_file(param_file=None, verbose=True):
     """
     Load a param file and add default parameters if any missing
     """
-    param = EazyParam(param_file, verbose=True)
+    param = EazyParam(param_file, verbose=verbose)
     if param_file is not None:
         # Read defaults
         defaults = EazyParam(None, verbose=False)
@@ -182,7 +182,7 @@ class EazyParam(object):
 
         # Positive nonzero
         for k in ["Z_STEP", "H0", "RF_PADDING"]:
-            if self[k] < 0:
+            if self[k] <= 0:
                 raise ValueError(f"{k} ({self[k]}) must be > 0")
 
     @property

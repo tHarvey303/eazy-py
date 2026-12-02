@@ -1160,7 +1160,7 @@ class PhotoZ(object):
         self.trdz = utils.trapz_dx(self.zgrid)
 
 
-    def prior_beta(self, w1=1350, w2=1800, dw=100, sample=None, width_params={'k':-5, 'z_split':4, 'sigma0':20, 'sigma1':0.5, 'center':-1.5}):
+    def prior_beta(self, w1=1350, w2=1800, dw=100, sample=None, width_params=None):
         """
         Prior on UV slope β to disfavor red low-z galaxies put at z>4 with 
         unphysically-red colors.
@@ -1226,8 +1226,9 @@ class PhotoZ(object):
             Boolean or index array for computing only a subset of objects in
             the catalog
         
-        width_params : dict
-            Parameters of the prior 
+        width_params : dict, None
+            Parameters of the prior, which update the defaults 
+            ``{'k':-5, 'z_split':4, 'sigma0':20, 'sigma1':0.5, 'center':-1.5}``
         
         Returns
         -------
@@ -1260,9 +1261,10 @@ class PhotoZ(object):
         
         # Width of beta distribution, logistic
         #k = -5
-        wi = {'k':-5, 'z_split':4, 'sigma0':100, 'sigma1':1, 'center':-1.5}
-        for k in width_params:
-            wi[k] = width_params[k]
+        wi = {'k':-5, 'z_split':4, 'sigma0':20, 'sigma1':0.5, 'center':-1.5}
+        if width_params is not None:
+            for k in width_params:
+                wi[k] = width_params[k]
             
         sigma_z = 1./(1+np.exp(-wi['k']*(self.zgrid - wi['z_split']))) 
         sigma_z = sigma_z*wi['sigma0'] + wi['sigma1']
@@ -2029,7 +2031,7 @@ class PhotoZ(object):
             self.ZPHOT_USER = True
             
         if ((self.param['FIX_ZSPEC'] in utils.TRUE_VALUES) & 
-            ('z_spec' in self.cat.colnames)):
+            (self.fixed_cols.get('z_spec', None) in self.cat.colnames)):
             has_zsp = self.ZSPEC > self.zgrid[0]
             self.zbest[has_zsp] = self.ZSPEC[has_zsp]
             self.ZPHOT_AT_ZSPEC = True

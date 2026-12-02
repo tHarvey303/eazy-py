@@ -318,6 +318,10 @@ class PhotoZ(object):
         self.idx = np.arange(self.NOBJ, dtype=int)
         self.zp = np.ones(self.NFILT)
         
+        # Read the zeropoints before the prior, which uses fnu*zp
+        if zeropoint_file is not None:
+            self.read_zeropoint(zeropoint_file)
+        
         ### Read prior file
         self.full_logprior = np.zeros((self.NOBJ, self.NZ), 
                                   dtype=self.ARRAY_DTYPE)
@@ -329,11 +333,6 @@ class PhotoZ(object):
         
         self.lnp_beta = self.lnp*0.
         
-        if zeropoint_file is not None:
-            self.read_zeropoint(zeropoint_file)
-        else:
-            self.zp = self.f_numbers*0+1.
-            
         self.lnpmax = np.zeros(self.NOBJ, dtype=self.ARRAY_DTYPE)
         self.zml = None
         self.zbest = np.zeros_like(self.lnpmax)
@@ -861,6 +860,10 @@ class PhotoZ(object):
         file and ``scale`` is *multiplied* to the fluxes and uncertainties
         of that filter.
         
+        If the apparent magnitude prior has already been computed 
+        (`~eazy.photoz.PhotoZ.set_prior`), it is recomputed with the new 
+        zeropoints.
+        
         Parameters
         ----------
         zeropoint_file : str
@@ -879,6 +882,10 @@ class PhotoZ(object):
             else:
                 warnings.warn(f'Filter {fnum} in {zeropoint_file} not ' + 
                                'in the filter list', AstropyUserWarning)
+        
+        # The prior magnitude depends on zp
+        if hasattr(self, 'prior_mags'):
+            self.set_prior(verbose=False)
 
     
     def make_csv_catalog(self, include_zeropoints=True, scale_to_ujy=True):
@@ -1340,6 +1347,13 @@ class PhotoZ(object):
         Sets `prior_mags`, `prior_data`, `prior_mag_cat`, `full_logprior`
         attributes
         
+        The prior magnitude is computed from ``fnu * ext_redden * zp`` of 
+        the ``PRIOR_FILTER`` band, i.e. the same flux densities used in the
+        fit, with the `zp` and `ext_redden` values **at the time of the 
+        call**.  `~eazy.photoz.PhotoZ.read_zeropoint` calls this again, but 
+        if `zp` is changed directly (e.g., ``ez.zp = ...``), call 
+        `set_prior` again to update the prior.
+        
         """
         if not os.path.exists(self.param['PRIOR_FILE']):
             msg = 'PRIOR_FILE ({0}) not found!'
@@ -1374,7 +1388,11 @@ class PhotoZ(object):
             ix = np.arange(self.NFILT) == ix
         else:
             ix = self.f_numbers == int(self.param['PRIOR_FILTER'])
-            
+        
+        # Reset in case this is called again
+        self.full_logprior = np.zeros((self.NOBJ, self.NZ), 
+                                      dtype=self.ARRAY_DTYPE)
+        
         if ix.sum() == 0:
             msg = 'PRIOR_FILTER ({0}) not found in the catalog!'
             warnings.warn(msg.format(self.param['PRIOR_FILTER']), 
@@ -1383,8 +1401,15 @@ class PhotoZ(object):
             self.prior_mag_cat = np.zeros(self.NOBJ, dtype=self.ARRAY_DTYPE)-1
             
         else:
-            self.prior_mag_cat = self.param['PRIOR_ABZP'] 
-            self.prior_mag_cat += -2.5*np.log10(np.squeeze(self.fnu[:,ix]))
+            # Same fluxes as in the fit.  First column if PRIOR_FILTER 
+            # appears more than once; scalar ix keeps 1D shape for NOBJ=1
+            ix = np.where(ix)[0][0]
+            fnu_scl = (self.ext_redden*self.zp)[ix]
+            fnu_prior = (self.fnu[:,ix]*fnu_scl).astype(self.fnu.dtype)
+            with np.errstate(invalid='ignore', divide='ignore'):
+                self.prior_mag_cat = (self.param['PRIOR_ABZP'] 
+                                      - 2.5*np.log10(fnu_prior))
+                                      
             self.prior_mag_cat[~np.isfinite(self.prior_mag_cat)] = -1
             
             for i in range(self.NOBJ):

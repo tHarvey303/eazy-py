@@ -1646,7 +1646,8 @@ class PhotoZ(object):
                 
                 # Call the JIT-compiled function
                 chi2_z, coeffs_z = fit_by_redshift_dispatcher(
-                    'numba_nnls', A, fnu_corr, efnu_corr, TEFz, self.zp, renorm_t, hess_threshold
+                    'numba_nnls', A, fnu_corr, efnu_corr, TEFz, self.zp, renorm_t, hess_threshold,
+                    n_min_colors=self.n_min_colors
                 )
                 
                 self.chi2_fit[idx_fit, iz] = chi2_z
@@ -1668,7 +1669,8 @@ class PhotoZ(object):
                     self.param.params['VERBOSITY'], 
                     fitter,
                     renorm_t,
-                    hess_threshold
+                    hess_threshold,
+                    n_min_colors=self.n_min_colors
                 )
                 
                 self.chi2_fit[idx_fit,iz] = _res[1]
@@ -1696,7 +1698,8 @@ class PhotoZ(object):
                      self.param.params['VERBOSITY'],
                      fitter,
                      renorm_t,
-                     hess_threshold
+                     hess_threshold,
+                     self.n_min_colors
                     )
                 ) 
                 for iz, z in enumerate(self.zgrid)
@@ -3785,6 +3788,19 @@ class PhotoZ(object):
         del(lnp)
 
 
+    @property
+    def n_min_colors(self):
+        """
+        Minimum number of valid bands (``efnu > 0``) for an object to be 
+        fit, from the ``N_MIN_COLORS`` parameter (2 if not set).
+        """
+        val = self.param.params.get('N_MIN_COLORS', None)
+        try:
+            return int(float(val))
+        except (TypeError, ValueError):
+            return 2
+    
+    
     def get_maxlnp_redshift(self, prior=False, beta_prior=False, clip_wavelength=1100):
         """Fit parabola to `lnp` to get continuous max(lnp) redshift.
         
@@ -6589,7 +6605,7 @@ def _integrate_tempfilt(itemp, templ, zgrid, RES, f_numbers, add_igm, galactic_e
     return itemp, tempfilt
 
 
-def fit_by_redshift(iz, z, A, fnu_corr, efnu_corr, TEFz, zp, verbose, fitter, renorm_t, hess_threshold):
+def fit_by_redshift(iz, z, A, fnu_corr, efnu_corr, TEFz, zp, verbose, fitter, renorm_t, hess_threshold, n_min_colors=2):
     r"""
     Fit all objects in the catalog at a given reshift for parallelization
     
@@ -6626,6 +6642,11 @@ def fit_by_redshift(iz, z, A, fnu_corr, efnu_corr, TEFz, zp, verbose, fitter, re
     
     hess_threshold : float
     
+    n_min_colors : int
+        Minimum number of valid bands (``efnu_corr > 0``) for an object to
+        be fit (``N_MIN_COLORS`` parameter).  Objects with fewer keep
+        ``chi2 = 0`` and are treated as not fitted.
+    
     Returns
     -------
     iz : int
@@ -6653,7 +6674,7 @@ def fit_by_redshift(iz, z, A, fnu_corr, efnu_corr, TEFz, zp, verbose, fitter, re
         efnu_i = efnu_corr[iobj,:]
         ok_band = (efnu_i > 0)
         
-        if ok_band.sum() < 2:
+        if ok_band.sum() < n_min_colors:
             continue
         
         _res = template_lsq(

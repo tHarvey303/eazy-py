@@ -355,12 +355,13 @@ def template_lsq_numba_covar(fnu_i, efnu_i, Ain, TEFz, zp, renorm_t,
 
 @numba.njit(parallel=True, cache=True)
 def fit_by_redshift_numba(A, fnu_corr, efnu_corr, TEFz, zp, renorm_t,
-                          hess_threshold):
+                          hess_threshold, n_min_colors):
     """
     Fits all objects at a single redshift in parallel using Numba.
 
     Replicates `photoz.fit_by_redshift`, including skipping objects with
-    fewer than two valid bands (which keep chi2 = 0).
+    fewer than ``n_min_colors`` valid bands (``efnu_corr > 0``), which
+    keep chi2 = 0.
     """
     NOBJ, NFILT = fnu_corr.shape
     NTEMP = A.shape[0]
@@ -373,7 +374,7 @@ def fit_by_redshift_numba(A, fnu_corr, efnu_corr, TEFz, zp, renorm_t,
         for k in range(NFILT):
             if efnu_corr[iobj, k] > 0:
                 nvalid += 1
-        if nvalid < 2:
+        if nvalid < n_min_colors:
             continue
 
         chi2_obj, coeffs_obj, _ = template_lsq_numba(
@@ -387,14 +388,18 @@ def fit_by_redshift_numba(A, fnu_corr, efnu_corr, TEFz, zp, renorm_t,
 
 
 def fit_by_redshift_dispatcher(fitter_name, A, fnu_corr, efnu_corr, TEFz, zp,
-                               renorm_t, hess_threshold):
+                               renorm_t, hess_threshold, n_min_colors=2):
     """
     Selects the fitting function based on the provided name.
     This allows for easy extension to other numba-based fitters.
+
+    ``n_min_colors`` is the minimum number of valid bands for an object to
+    be fit (``N_MIN_COLORS`` parameter).
     """
     if fitter_name.lower() == 'numba_nnls':
         return fit_by_redshift_numba(
-            A, fnu_corr, efnu_corr, TEFz, zp, renorm_t, hess_threshold
+            A, fnu_corr, efnu_corr, TEFz, zp, renorm_t, hess_threshold,
+            int(n_min_colors)
         )
     else:
         raise ValueError(

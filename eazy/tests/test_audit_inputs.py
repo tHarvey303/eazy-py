@@ -291,6 +291,22 @@ def test_translate_pairing():
     assert np.allclose(ez.efnu[:, i], 10.0)
 
 
+def test_translate_self_mapping():
+    """
+    Columns literally named F<n>/E<n> that the translate file also maps onto
+    themselves are counted once (audit B13)
+    """
+    cat = make_catalog(5)
+    rows = []
+    for fn in FNUMS:
+        rows += [(f"F{fn}", f"F{fn}"), (f"E{fn}", f"E{fn}")]
+
+    tr = Table(rows=rows, names=["column", "trans"])
+    ez = make_ez(cat, translate=tr)
+    assert list(ez.f_numbers) == FNUMS
+    assert ez.fnu.shape == (5, len(FNUMS))
+
+
 ###### Missing data and uncertainties (A9, A11a, A11c)
 
 def test_set_sys_err_mask_and_tef_lnp():

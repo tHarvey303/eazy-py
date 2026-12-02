@@ -599,7 +599,13 @@ class Viewer(object):
         efnu_i = np.sqrt(
             efnu_orig**2 + (self.param['SYS_ERR'] * np.maximum(fnu_i, 0.))**2
         )
-        
+
+        # Same missing-data mask as `PhotoZ.set_sys_err`
+        with np.errstate(invalid='ignore'):
+            missing = ~(efnu_orig > 0) | ~ok_i
+
+        efnu_i[missing] = self.param['NOT_OBS_THRESHOLD'] - 9
+
         return z_i, fnu_i, efnu_i, ra_i, dec_i, chi2_i, zspec_i, ok_i
 
 

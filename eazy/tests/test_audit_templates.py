@@ -320,6 +320,11 @@ def test_hdf5_roundtrip(toy_files):
     assert view.tempfilt.redshift_type == "interp"
     assert view.tempfilt.add_igm
 
+    # Viewer rebuilds efnu with the same missing-data mask as set_sys_err
+    for ix in range(ez.NOBJ):
+        efnu_i = view.get_object_data(ix)[2]
+        assert np.allclose(efnu_i, ez.efnu[ix, :], rtol=1e-6)
+
 
 ######## Template units, IGM state, redden (B6, B11)
 

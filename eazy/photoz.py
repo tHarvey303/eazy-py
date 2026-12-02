@@ -767,7 +767,11 @@ class PhotoZ(object):
                     
                 if k not in self.cat.colnames:
                     continue
-                
+
+                # Column literally named F<n> already collected above
+                if k in self.flux_columns:
+                    continue
+
                 # Error column: translate entry E<n> matching this F<n>,
                 # required to be unique among the catalog columns
                 ecode = 'E' + fcol[1:]

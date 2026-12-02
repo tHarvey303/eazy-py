@@ -763,19 +763,46 @@ class PhotoZ(object):
                     # Has character at the end
                     f_number = int(fcol[1:-1])
                     
-                for ke in self.translate.trans:
-                    #if self.translate.trans[ke] == 'E{0}'.format(f_number):
-                    if self.translate.trans[ke] == fcol.replace('F','E'):
-                        break
-                                 
-                if (k in self.cat.colnames) & (ke in self.cat.colnames):
-                    self.filters.append(self.RES[f_number])
-                    self.flux_columns.append(k)
-                    self.err_columns.append(ke)
-                    self.f_numbers.append(f_number)
-                    msg = '{0} {1} ({2:3d}): {3}'
-                    print(msg.format(k, ke, f_number, 
-                                     self.filters[-1].name.split()[0]))
+                if k not in self.cat.colnames:
+                    continue
+                
+                # Error column: translate entry E<n> matching this F<n>,
+                # required to be unique among the catalog columns
+                ecode = 'E' + fcol[1:]
+                err_keys = [ke for ke in self.translate.trans
+                            if self.translate.trans[ke] == ecode]
+                
+                if len(err_keys) == 0:
+                    msg = (f'Translate file has no {ecode} entry for the '
+                           f'flux column {k} ({fcol})')
+                    raise ValueError(msg)
+                
+                err_keys = [ke for ke in err_keys if ke in self.cat.colnames]
+                if len(err_keys) == 0:
+                    msg = (f'Error column for {k} ({ecode}) not found in the '
+                           'catalog, skipping it')
+                    warnings.warn(msg, AstropyUserWarning)
+                    continue
+                
+                flux_keys = [kf for kf in self.translate.trans
+                             if (self.translate.trans[kf] == fcol) & 
+                                (kf in self.cat.colnames)]
+                
+                if (len(err_keys) > 1) | (len(flux_keys) > 1):
+                    msg = (f'Ambiguous translation: catalog columns '
+                           f'{flux_keys} are all {fcol} and {err_keys} are '
+                           f'all {ecode}.  Give each flux/error pair its own '
+                           'code (e.g., F413a / E413a).')
+                    raise ValueError(msg)
+                
+                ke = err_keys[0]
+                self.filters.append(self.RES[f_number])
+                self.flux_columns.append(k)
+                self.err_columns.append(ke)
+                self.f_numbers.append(f_number)
+                msg = '{0} {1} ({2:3d}): {3}'
+                print(msg.format(k, ke, f_number, 
+                                 self.filters[-1].name.split()[0]))
                         
         self.f_numbers = np.array(self.f_numbers)
         if len(self.f_numbers) == 0:

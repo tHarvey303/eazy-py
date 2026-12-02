@@ -20,12 +20,19 @@ WAVELENGTH_FILE      templates/uvista_nmf/lambda.def # Wavelength grid definitio
 TEMP_ERR_FILE        templates/uvista_nmf/template_error_10.def # Template error definition file
 TEMP_ERR_A2          0.20               # Template error amplitude
 SYS_ERR              0.01               # Systematic flux error (% of flux)
-APPLY_IGM            y                  # Apply Madau 1995 IGM absorption
-IGM_SCALE_TAU        1.0                # Scale factor times Inoue14 IGM tau
-ADD_CGM              y                  # Add Asada24 CGM damping wing absorption
+APPLY_IGM            y                  # Apply IGM absorption (and the CGM if ADD_CGM); n switches off both
+IGM_SCALE_TAU        1.0                # Scale factor times Inoue14 IGM tau (does not scale the CGM)
+ADD_CGM              y                  # Add Asada24 CGM damping wing absorption (z >= 6 only, abrupt switch-on at z=6)
 SIGMOID_PARAM1       3.5918             # Sigmoid func parameter (A) for the N_HI-z relation in Asada24
 SIGMOID_PARAM2       1.8414             # Sigmoid func parameter (a) for the N_HI-z relation in Asada24
 SIGMOID_PARAM3       18.001             # Sigmoid func parameter (C) for the N_HI-z relation in Asada24
+
+#TEMPLATE_REDSHIFT_TYPE nearest         # Slice rule for redshift-dependent templates (e.g. sfhz): nearest, floor or interp.
+                                        # If not set, eazy.photoz.TEMPLATE_REDSHIFT_TYPE ('nearest') is used.  Applies to
+                                        # tempfilt and to the post-fit products (rest-frame fluxes, SPS parameters, show_fit).
+                                        # With 'nearest' the template switches abruptly to the next slice at the mid-points
+                                        # between slice redshifts, and z_ml piles up just below these points (corr_sfhz_13:
+                                        # z = 4.501, 5.719, 7.207, 9.024).  'interp' interpolates linearly between slices.
 
 
 FITTER               nnls               # Template fit mode
@@ -72,9 +79,9 @@ PRIOR_FLOOR          1.e-2
 ## Redshift Grid
 FIX_ZSPEC            n                  # Fix redshift to catalog zspec
 Z_MIN                0.01               # Minimum redshift
-Z_MAX                12.0                # Maximum redshift
+Z_MAX                12.0                # Maximum redshift (exclusive: the grid stops at the last step below Z_MAX)
 Z_STEP               0.01               # Redshift step size
-Z_STEP_TYPE          1                  #  0 = ZSTEP, 1 = Z_STEP*(1+z) (deprecated in eazypy; only type=1)
+Z_STEP_TYPE          1                  #  0 = ZSTEP, 1 = Z_STEP*(1+z); other values raise an error
 
 ## Zeropoint Offsets
 GET_ZP_OFFSETS       n                  # Look for zphot.zeropoint file and compute zeropoint offsets (deprecated in eazypy)

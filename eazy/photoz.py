@@ -1000,6 +1000,12 @@ class PhotoZ(object):
         # lnP term for TEF
         if compute_tef_lnp:
             self.compute_tef_lnp(in_place=True)
+        elif np.any(self.TEFgrid > 0):
+            msg = ('The template error function is nonzero (TEMP_ERR_A2 = '
+                   f"{self.param['TEMP_ERR_A2']}) but compute_tef_lnp=False: "
+                   'the likelihood lacks the -0.5*sum(log(var)) term of the '
+                   'TEF, so P(z) favours redshifts where the TEF is large.')
+            warnings.warn(msg, AstropyUserWarning)
 
 
     def set_sys_err(self, positive=True, in_place=True):

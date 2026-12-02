@@ -463,7 +463,13 @@ def _single_object_fit_at_zbest_numba(fnu_i, efnu_i, A, TEFz, zp, ndraws,
     draws from the fit covariance, and propagate them to the model fluxes.
 
     Matches the per-object body of `photoz._fit_at_zbest_group`: the draws
-    are *not* clipped to be positive.
+    are *not* clipped to be positive.  If draws were requested but cannot
+    be generated, ``efmodel = -1``: for an invalid fit (no valid bands or
+    templates; the draws stay zero) and for a non-finite covariance of the
+    active templates (the draws are NaN).
+
+    The draws use numba's global random state; seed it per object
+    (`seed_numba_rng`) for reproducible draws.
     """
     ndraws_int = int(ndraws)
     NTEMP, NFILT = A.shape
@@ -477,6 +483,11 @@ def _single_object_fit_at_zbest_numba(fnu_i, efnu_i, A, TEFz, zp, ndraws,
     if ndraws_int <= 0:
         return chi2, coeffs, fmodel, efmodel, coeffs_draws
 
+    if not np.isfinite(chi2):
+        # Invalid fit (photoz.template_lsq returns draws=None)
+        efmodel[:] = -1.0
+        return chi2, coeffs, fmodel, efmodel, coeffs_draws
+
     active_indices = np.where(coeffs > 0)[0]
     n_active = len(active_indices)
     if n_active == 0:
@@ -484,6 +495,10 @@ def _single_object_fit_at_zbest_numba(fnu_i, efnu_i, A, TEFz, zp, ndraws,
 
     covar_active, covar_ok = _gather_active_covar(covar, active_indices)
     if not covar_ok:
+        # Singular covariance: python draws are NaN for active templates
+        efmodel[:] = -1.0
+        for i in range(n_active):
+            coeffs_draws[:, active_indices[i]] = np.nan
         return chi2, coeffs, fmodel, efmodel, coeffs_draws
 
     draws = multivariate_normal_numba(

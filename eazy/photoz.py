@@ -3713,6 +3713,27 @@ class PhotoZ(object):
         Returns
         -------
         Updates `lnp`, `lnpmax` attributes.
+        
+        Notes
+        -----
+        The log-likelihood is 
+        
+            ``lnp = -chi2_fit / 2 + tef_lnp (+ log prior terms) - norm``
+            
+        where ``tef_lnp = -0.5 * sum(log(var(z)))`` is the normalization of
+        the Gaussian likelihood with the redshift-dependent template error
+        function (`~eazy.photoz.PhotoZ.compute_tef_lnp`).  With the TEF on,
+        `zml` and the P(z) products therefore maximize / integrate
+        ``chi2_fit - 2 * tef_lnp`` (`~eazy.photoz.PhotoZ.chi2_with_tef`),
+        not `chi2_fit`, which is what the ``chi2`` output columns are 
+        based on.
+        
+        Objects that were not fit (all ``chi2_fit == 0``) get 
+        ``lnp = -inf`` at all redshifts, i.e. ``exp(lnp) = 0`` rather than a
+        flat P(z).
+        
+        The arithmetic is done in float64; `lnp` is stored as 
+        `ARRAY_DTYPE`.
             
         """
         import time
@@ -3720,7 +3741,7 @@ class PhotoZ(object):
         has_chi2 = (self.chi2_fit != 0).sum(axis=1) > 0 
         #min_chi2 = self.chi2_fit[has_chi2,:].min(axis=1)
         
-        loglike = -self.chi2_fit[has_chi2,:]/2.
+        loglike = -np.asarray(self.chi2_fit[has_chi2,:], dtype=np.float64)/2.
         #pz = np.exp(-(self.chi2_fit[has_chi2,:].T-min_chi2)/2.).T
         
         if self.param['VERBOSITY'] >= 2:
@@ -3774,6 +3795,7 @@ class PhotoZ(object):
         
         if in_place:
             self.lnp[has_chi2,:] = lnp
+            self.lnp[~has_chi2,:] = -np.inf
             self.lnpmax[has_chi2] = -log_norm
         
             self.lnp_with_prior = prior
@@ -3788,6 +3810,30 @@ class PhotoZ(object):
         del(lnp)
 
 
+    @property
+    def chi2_with_tef(self):
+        """
+        The chi2-like quantity that `lnp` (and hence `zml` and P(z)) is 
+        based on, ``chi2_fit - 2 * tef_lnp`` in float64 
+        (`~eazy.photoz.PhotoZ.compute_lnp`), or `chi2_fit` if the TEF 
+        normalization `tef_lnp` was not computed.  Priors are not included.
+        
+        ``tef_lnp`` contains a redshift-independent term, so only 
+        differences in redshift are meaningful (e.g., between low- and 
+        high-z solutions).  Rows of objects that were not fit are left as in
+        `chi2_fit` (zeros).
+        """
+        chi2 = np.array(self.chi2_fit, dtype=np.float64)
+        tef_lnp = getattr(self, 'tef_lnp', None)
+        if tef_lnp is None:
+            return chi2
+        
+        has_chi2 = (self.chi2_fit != 0).sum(axis=1) > 0
+        chi2[has_chi2,:] -= 2*np.asarray(tef_lnp[has_chi2,:], 
+                                         dtype=np.float64)
+        return chi2
+    
+    
     @property
     def n_min_colors(self):
         """
@@ -3927,7 +3973,7 @@ class PhotoZ(object):
         zsq = np.dot(self.zgrid[:,None], np.ones_like(self.zgrid)[None,:])
         L = self._loss((zsq-self.zgrid)/(1+self.zgrid))
         
-        Rz = self.lnp*0.
+        Rz = np.zeros_like(self.lnp)
         
         has_chi2 = (self.chi2_fit != 0).sum(axis=1) > 0 
         hasz = self.zbest > self.zgrid[0]
@@ -4089,7 +4135,8 @@ class PhotoZ(object):
         """
         import peakutils
         
-        ok = self.zbest > self.zgrid[0]      
+        # Objects that were fit
+        ok = (self.chi2_fit != 0).sum(axis=1) > 0 
 
         peaks = [0]*self.NOBJ
         numpeaks = np.zeros(self.NOBJ, dtype=int)

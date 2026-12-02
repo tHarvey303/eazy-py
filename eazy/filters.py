@@ -113,6 +113,13 @@ class FilterDefinition:
         Get the MW extinction correction within the filter.  
         
         Optionally supply a source spectrum.
+        
+        The extinction curve is evaluated only at filter wavelengths 
+        910 A < lambda < 6e4 A and set to zero outside that range, the same
+        per-wavelength rule used for the templates in 
+        `eazy.photoz.TemplateGrid`.  Note that the default F99 law 
+        (`eazy.utils.GalacticExtinction`) itself returns zero beyond its 
+        validity range (~3.3 microns), so e.g. IRAC ch2 gets no correction.
         """
         import astropy.units as u
         try:
@@ -130,11 +137,12 @@ class FilterDefinition:
         else:
             src = interp(self.wave, source_lam, source_flux, left=0, right=0)
         
-        if (self.wave.min() < 910) | (self.wave.max() > 6.e4):
-            Alambda = 0.
-        else:
+        # Clip per wavelength rather than for the whole filter
+        Alambda = np.zeros(self.wave.shape, dtype=float)
+        red = (self.wave > 910.) & (self.wave < 6.e4)
+        if red.sum() > 0:
             f99 = utils.GalacticExtinction(EBV=EBV, Rv=Rv)
-            Alambda = f99(self.wave)
+            Alambda[red] = f99(self.wave[red])
         
         src_red = trapz(self.throughput*src*10**(-0.4*Alambda)/self.wave, 
                            self.wave)               
@@ -152,6 +160,12 @@ class FilterDefinition:
     def ABVega(self):
         """
         Compute AB-Vega conversion
+        
+        Uses photon-counting weighting, i.e., integrals of 
+        :math:`f_\\lambda\\, T\\, \\lambda\\, d\\lambda`.  For energy-counting
+        filters (``photon_counter=False``) the stored ``throughput`` already
+        includes the :math:`1/\\lambda` conversion, so the same expression 
+        gives the energy-weighted value.
         """
         from astropy.constants import c
         import astropy.units as u
@@ -176,9 +190,9 @@ class FilterDefinition:
         # AB = 0, same units
         absp = 3631*1e-23*c.to(u.m/u.s).value*1.e10/full_x**2
         
-        # Integrate over the bandpass, flam dlam
-        num = trapz(vega_full*thru_full, full_x)
-        den = trapz(absp*thru_full, full_x)
+        # Integrate over the bandpass, photon-counting: flam lam dlam
+        num = trapz(vega_full*thru_full*full_x, full_x)
+        den = trapz(absp*thru_full*full_x, full_x)
         
         return -2.5*np.log10(num/den)
 
@@ -342,8 +356,22 @@ class FilterFile:
     def __getitem__(self, i1):
         """
         Return unit-indexed filter, e.g., 161 = 2mass-j
+        
+        Raises `IndexError` for filter numbers outside ``1..NFILT`` (in 
+        particular 0, which would otherwise silently return the last 
+        filter).
         """
-        return self.filters[i1-1]
+        import operator
+        try:
+            ix = operator.index(i1)
+        except TypeError:
+            return self.filters[i1-1]
+        
+        if (ix < 1) | (ix > self.NFILT):
+            raise IndexError(f'Filter number {ix} out of range: filter '
+                             f'numbers are unit-indexed, 1 to {self.NFILT}')
+        
+        return self.filters[ix-1]
 
 
     def names(self, verbose=True):

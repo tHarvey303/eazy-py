@@ -49,10 +49,45 @@ def _nnls_numba(A, b):
     Numba implementation of the Lawson-Hanson NNLS algorithm.
 
     Solves argmin_x || Ax - b ||_2 for x >= 0.
+
+    The problem is solved in scaled form, with every column of ``A`` and
+    the vector ``b`` normalised to unit 2-norm, and the solution is
+    unscaled at the end.  The stopping and feasibility tolerances are
+    therefore relative and the result does not depend on the units of
+    ``A`` or ``b``.  (With absolute tolerances, design matrices with
+    entries of order 1e-20, e.g. ``RENORM_TEMPLATES = n``, never entered
+    the active set.)
+
+    The gradient stopping tolerance on the normalised problem is
+    ``max(m, n) * eps**2``, i.e. effectively ``w <= 0`` as in the
+    Lawson-Hanson code behind `scipy.optimize.nnls`.  A looser
+    ``10 * max(m, n) * eps`` stops early on nearly degenerate template
+    sets (chi2 excess up to ~1e-7 relative to scipy).
     """
     m, n = A.shape
+    x_out = np.zeros(n, dtype=np.float64)
+
+    # Column and right-hand-side scaling
+    col_scale = np.ones(n, dtype=np.float64)
+    for j in range(n):
+        cn = np.sqrt(np.sum(A[:, j] ** 2))
+        if cn > 0:
+            col_scale[j] = cn
+
+    b_scale = np.sqrt(np.sum(b ** 2))
+    if not (b_scale > 0):
+        rnorm = np.linalg.norm(b)
+        return x_out, rnorm
+
+    As = np.empty((m, n), dtype=np.float64)
+    for j in range(n):
+        As[:, j] = A[:, j] / col_scale[j]
+    bs = b / b_scale
+
+    tol = max(m, n) * EPSILON * EPSILON
+
     x = np.zeros(n, dtype=np.float64)
-    w = np.dot(A.T, (b - np.dot(A, x)))
+    w = np.dot(As.T, (bs - np.dot(As, x)))
 
     # Active and passive sets
     P = np.zeros(n, dtype=np.bool_)
@@ -60,7 +95,7 @@ def _nnls_numba(A, b):
 
     max_iter = 3 * n
     for _ in range(max_iter):
-        if np.all(w[Z] <= EPSILON):
+        if (not np.any(Z)) or np.all(w[Z] <= tol):
             break
 
         j = np.argmax(w[Z])
@@ -71,15 +106,15 @@ def _nnls_numba(A, b):
 
         # Inner loop is bounded to protect against cycling
         for _inner in range(max_iter):
-            Ap = A[:, P]
-            s, _, _, _ = np.linalg.lstsq(Ap, b)
+            Ap = As[:, P]
+            s, _, _, _ = np.linalg.lstsq(Ap, bs)
 
             s_full = np.zeros(n, dtype=np.float64)
             s_full[P] = s
 
             if np.all(s > -EPSILON):
                 x = s_full
-                w = np.dot(A.T, (b - np.dot(A, x)))
+                w = np.dot(As.T, (bs - np.dot(As, x)))
                 break
 
             alpha = np.inf
@@ -97,8 +132,13 @@ def _nnls_numba(A, b):
             P[(P) & (np.abs(x) < EPSILON)] = False
             Z = ~P
 
-    rnorm = np.linalg.norm(np.dot(A, x) - b)
-    return x, rnorm
+    # Unscale; components accepted within -EPSILON of zero are set to zero
+    for j in range(n):
+        if x[j] > 0:
+            x_out[j] = x[j] * b_scale / col_scale[j]
+
+    rnorm = np.linalg.norm(np.dot(A, x_out) - b)
+    return x_out, rnorm
 
 
 @numba.njit(cache=True, fastmath=FASTMATH_SAFE)

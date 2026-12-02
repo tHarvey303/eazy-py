@@ -149,6 +149,21 @@ def cat_from_hdf5(h5file):
                                       f['cat/zp'][:]**0,
                                       f['cat/f_numbers'][:])
     
+    # Columns already named F<N> / E<N> are found directly by 
+    # `PhotoZ.read_catalog`, so drop their identity translations, which 
+    # would otherwise be counted a second time (doubling NFILT)
+    trans_map = dict(zip(trans['column'], trans['trans']))
+    identity = []
+    for i in range(0, len(trans), 2):
+        fc, ec = trans['column'][i], trans['column'][i+1]
+        if (trans_map[fc] == fc) & (trans_map[ec] == ec):
+            if fc.replace('F', 'E') == ec:
+                identity += [fc, ec]
+    
+    if len(identity) > 0:
+        keep = np.array([c not in identity for c in trans['column']])
+        trans = trans[keep]
+    
     return cat, trans
 
 

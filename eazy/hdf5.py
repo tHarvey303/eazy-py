@@ -95,6 +95,9 @@ def write_hdf5(pzobj, h5file='test.hdf5', include_fit_coeffs=False, include_temp
         # Parameters
         for k in pzobj.param.params:
             grp.attrs[k] = pzobj.param.params[k]
+        
+        # Template redshift rule actually used for tempfilt
+        grp.attrs['TEMPLATE_REDSHIFT_TYPE'] = pzobj.tempfilt_redshift_type
             
         dset = grp.create_dataset('tempfilt', data=pzobj.tempfilt.tempfilt)
         dset = grp.create_dataset('tempfilt_scale', data=pzobj.tempfilt.scale)
@@ -481,11 +484,17 @@ class Viewer(object):
         SEDs and refitting at other redshifts.
         """
 
+        # Files written before TEMPLATE_REDSHIFT_TYPE was stored use the 
+        # module default
+        rtype = photoz.check_template_redshift_type(
+                    self.param.params.get('TEMPLATE_REDSHIFT_TYPE', None))
+        
         with h5py.File(self.h5file, 'r') as f:
             self.tempfilt = photoz.TemplateGrid(self.zgrid, self.templates, 
                                     RES=self.param['FILTERS_RES'], 
                                     f_numbers=self.f_numbers, 
-                                    add_igm=self.param['IGM_SCALE_TAU'],
+                                    add_igm=photoz.apply_igm_from_param(self.param),
+                                    redshift_type=rtype,
                                 galactic_ebv=self.MW_EBV,
                                 Eb=self.param['SCALE_2175_BUMP'], 
                                 n_proc=1, cosmology=self.cosmology, 

@@ -49,7 +49,8 @@ NUVRK_FILTERS = [121, 158, 163]
 
 CDF_SIGMAS = np.linspace(-5, 5, 51)
 
-# nearest, interp
+# Default rule for the slice of redshift-dependent templates: 'nearest',
+# 'floor' or 'interp'.  Per run with the TEMPLATE_REDSHIFT_TYPE parameter.
 TEMPLATE_REDSHIFT_TYPE = 'nearest'
 
 PLOTLY_LAYOUT_KWARGS = {'template':'plotly_white', 'showlegend':False}
@@ -347,7 +348,8 @@ class PhotoZ(object):
             self.tempfilt = TemplateGrid(self.zgrid, self.templates, 
                                         RES=self.param['FILTERS_RES'], 
                                         f_numbers=self.f_numbers, 
-                                        add_igm=self.param['IGM_SCALE_TAU'],
+                                        add_igm=apply_igm_from_param(self.param),
+                                        redshift_type=self.template_redshift_type,
                                     galactic_ebv=self.MW_EBV,
                                     Eb=self.param['SCALE_2175_BUMP'], 
                                     n_proc=n_proc, cosmology=self.cosmology, 
@@ -1017,6 +1019,32 @@ class PhotoZ(object):
         self.lc_reddest = np.max(self.ok_data*self.pivot, axis=1)
         
         return self.nusefilt
+
+
+    @property
+    def template_redshift_type(self):
+        """
+        Rule for selecting the slice of redshift-dependent templates (see 
+        `~eazy.templates.Template.zindex`), from the ``TEMPLATE_REDSHIFT_TYPE``
+        parameter if set, otherwise the module default 
+        `eazy.photoz.TEMPLATE_REDSHIFT_TYPE`.  Used to build `tempfilt`.
+        """
+        rtype = self.param.params.get('TEMPLATE_REDSHIFT_TYPE', None)
+        return check_template_redshift_type(rtype)
+
+
+    @property
+    def tempfilt_redshift_type(self):
+        """
+        Template redshift rule used for the `tempfilt` grid, which the 
+        post-fit products (rest-frame fluxes, SPS parameters, `show_fit`) 
+        follow
+        """
+        if hasattr(self, 'tempfilt'):
+            if hasattr(self.tempfilt, 'redshift_type'):
+                return self.tempfilt.redshift_type
+        
+        return self.template_redshift_type
 
 
     def set_zgrid(self):
@@ -2551,7 +2579,8 @@ class PhotoZ(object):
             self.tempfilt = TemplateGrid(self.zgrid, self.templates, 
                                          RES=self.RES, 
                                          f_numbers=self.f_numbers, 
-                                         add_igm=self.param['IGM_SCALE_TAU'],
+                                         add_igm=apply_igm_from_param(self.param),
+                                         redshift_type=self.tempfilt_redshift_type,
                                          galactic_ebv=self.MW_EBV,
                                          Eb=self.param['SCALE_2175_BUMP'], 
                                          n_proc=0, cosmology=self.cosmology, 
@@ -2818,7 +2847,8 @@ class PhotoZ(object):
             dtype=self.ARRAY_DTYPE
         )
         for i in range(self.NTEMP):
-            zargs = {'z':z, 'redshift_type':TEMPLATE_REDSHIFT_TYPE}
+            zargs = {'z':z, 'redshift_type':getattr(self.tempfilt,
+                                'redshift_type', TEMPLATE_REDSHIFT_TYPE)}
             fnu = self.templates[i].flux_fnu(**zargs) * self.tempfilt.scale[i]
             try:
                 tempflux[i, :] = fnu
@@ -3399,7 +3429,8 @@ class PhotoZ(object):
         _tempfilt = TemplateGrid(self.zgrid, self.templates, 
                                    RES=self.RES, 
                                    f_numbers=np.array(f_numbers), 
-                                   add_igm=self.param['IGM_SCALE_TAU'],
+                                   add_igm=apply_igm_from_param(self.param),
+                                   redshift_type=self.tempfilt_redshift_type,
                                    galactic_ebv=self.MW_EBV,
                                    Eb=self.param['SCALE_2175_BUMP'], 
                                    n_proc=n_proc, verbose=verbose, 
@@ -3568,12 +3599,20 @@ class PhotoZ(object):
         
         rf_lc = np.array([f_i.pivot for f_i in f_list])
         
+        # Template slice(s) at each zgrid redshift with the same rule as 
+        # `tempfilt` (for 'nearest' / 'floor' frac=1 and lo=hi)
+        rtype = self.tempfilt_redshift_type
         for i_t, templ in enumerate(self.templates):
-            iz = np.maximum(templ.zindex(self.zgrid), 0)
-            _rf = [templ.integrate_filter(f_list, z=0, iz=i) 
-                   for i in range(templ.NZ)]
+            lo, hi, frac = templ.zindex_weights(self.zgrid, 
+                                                redshift_type=rtype)
+            _rf = np.array([templ.integrate_filter(f_list, z=0, iz=i) 
+                            for i in range(templ.NZ)])
             
-            rf_tempfilt[:, i_t, :] = np.array(_rf)[iz,:]
+            if rtype == 'interp':
+                rf_tempfilt[:, i_t, :] = (frac[:,None]*_rf[lo,:] + 
+                                          (1-frac[:,None])*_rf[hi,:])
+            else:
+                rf_tempfilt[:, i_t, :] = _rf[lo,:]
             
         izbest = self.izbest*1
 
@@ -4384,12 +4423,14 @@ class PhotoZ(object):
                     if templ.NZ == 0:
                         iz = iz0
                         temp_matrix[:, _i] = temp_par[_i, iz]
-                    elif TEMPLATE_REDSHIFT_TYPE == 'interp':
+                    elif self.tempfilt_redshift_type == 'interp':
+                        # Linear in z between slices, same as zindex interp
                         par_int = np.interp(zb, templ.redshifts,
                                             temp_par[_i, :])
                         temp_matrix[:, _i] = par_int
                     else:
-                        iz = templ.zindex(zb)
+                        iz = templ.zindex(zb, 
+                                  redshift_type=self.tempfilt_redshift_type)
                         temp_matrix[:, _i] = temp_par[_i, iz]
                 
                 temp_par_zdep[par] = temp_matrix        
@@ -4981,12 +5022,14 @@ calculations.
                     if templ.NZ == 0:
                         iz = iz0
                         temp_matrix[:, _i] = temp_par[_i, iz]
-                    elif TEMPLATE_REDSHIFT_TYPE == 'interp':
+                    elif self.tempfilt_redshift_type == 'interp':
+                        # Linear in z between slices, same as zindex interp
                         par_int = np.interp(zb, templ.redshifts,
                                             temp_par[_i, :])
                         temp_matrix[:, _i] = par_int
                     else:
-                        iz = templ.zindex(zb)
+                        iz = templ.zindex(zb, 
+                                  redshift_type=self.tempfilt_redshift_type)
                         temp_matrix[:, _i] = temp_par[_i, iz]
                 
                 temp_par_zdep[par] = temp_matrix        
@@ -5667,7 +5710,8 @@ calculations.
             tempfilt = TemplateGrid(self.zgrid, template_list, 
                                     RES=self.RES, 
                                     f_numbers=self.f_numbers, 
-                                    add_igm=self.param['IGM_SCALE_TAU'],
+                                    add_igm=apply_igm_from_param(self.param),
+                                    redshift_type=self.tempfilt_redshift_type,
                                     galactic_ebv=self.MW_EBV,
                                     Eb=self.param['SCALE_2175_BUMP'], 
                                     cosmology=self.cosmology, 
@@ -6225,7 +6269,7 @@ def _obj_nnls(coeffs, A, fnu_i, efnu_i):
 
 
 class TemplateGrid(object):
-    def __init__(self, zgrid, templates, RES='FILTERS.RES.latest', f_numbers=[156], add_igm=True, galactic_ebv=0, Eb=0, n_proc=4, interpolator=None, filters=None, verbose=2, cosmology=None, array_dtype=np.float32, tempfilt_data=None):
+    def __init__(self, zgrid, templates, RES='FILTERS.RES.latest', f_numbers=[156], add_igm=True, galactic_ebv=0, Eb=0, n_proc=4, interpolator=None, filters=None, verbose=2, cosmology=None, array_dtype=np.float32, tempfilt_data=None, redshift_type=None):
         """
         Integrate filters through filters on a redshift grid
         
@@ -6245,7 +6289,11 @@ class TemplateGrid(object):
             integrate.
         
         add_igm : bool
-            Add IGM absorption as a function of redshift
+            Add IGM absorption as a function of redshift, using each 
+            template's ``igm`` model (`~eazy.templates.Template.igm`), which
+            sets the IGM ``scale_tau`` and whether the CGM is added.  
+            `~eazy.photoz.PhotoZ` sets this from the ``APPLY_IGM`` parameter
+            (`~eazy.photoz.apply_igm_from_param`).
         
         galactic_ebv : float
             MW extinction :math:`E(B-V)`
@@ -6273,6 +6321,13 @@ class TemplateGrid(object):
         
         tempfilt_data : array
             Precomputed array of integrated fluxes
+        
+        redshift_type : None, 'nearest', 'floor', 'interp'
+            Rule for choosing the slice(s) of redshift-dependent templates at
+            each ``zgrid`` redshift (see `~eazy.templates.Template.zindex`).
+            If None, use the module default 
+            `eazy.photoz.TEMPLATE_REDSHIFT_TYPE` at the time of the call.
+            Stored as the ``redshift_type`` attribute.
             
         Attributes
         ----------
@@ -6307,6 +6362,7 @@ class TemplateGrid(object):
         self.add_igm = add_igm
         self.galactic_ebv = galactic_ebv
         self.ARRAY_DTYPE = array_dtype
+        self.redshift_type = check_template_redshift_type(redshift_type)
         
         if cosmology is None:
             cosmology = WMAP9
@@ -6356,7 +6412,8 @@ class TemplateGrid(object):
                                              zgrid, RES,
                                              f_numbers, add_igm,
                                              galactic_ebv, Eb,
-                                             filters))
+                                             filters, 
+                                             self.redshift_type))
                            for itemp in range(self.NTEMP)]
 
                 pool.close()
@@ -6380,7 +6437,8 @@ class TemplateGrid(object):
                                                       zgrid, RES, 
                                                       f_numbers, add_igm,
                                                       galactic_ebv, Eb,
-                                                      filters)
+                                                      filters,
+                                                      self.redshift_type)
                     if verbose > 1:
                         msg = 'Process template {0} (NZ={1}).'
                         print(msg.format(templates[itemp].name,
@@ -6585,11 +6643,72 @@ class TemplateGrid(object):
         return zarr
 
 
-def _integrate_tempfilt(itemp, templ, zgrid, RES, f_numbers, add_igm, galactic_ebv, Eb, filters):
+TEMPLATE_REDSHIFT_TYPES = ('nearest', 'floor', 'interp')
+
+
+def check_template_redshift_type(redshift_type=None):
+    """
+    Validate a template redshift rule (see `~eazy.templates.Template.zindex`)
+    
+    Parameters
+    ----------
+    redshift_type : None or str
+        One of 'nearest', 'floor', 'interp'.  If None, use the module 
+        default `eazy.photoz.TEMPLATE_REDSHIFT_TYPE`.
+    
+    Returns
+    -------
+    redshift_type : str
+        Validated value
+    """
+    if redshift_type is None:
+        redshift_type = TEMPLATE_REDSHIFT_TYPE
+    
+    redshift_type = str(redshift_type).strip().lower()
+    if redshift_type not in TEMPLATE_REDSHIFT_TYPES:
+        msg = (f'TEMPLATE_REDSHIFT_TYPE = {redshift_type} not supported: '
+               f'must be one of {TEMPLATE_REDSHIFT_TYPES}')
+        raise ValueError(msg)
+    
+    return redshift_type
+
+
+def apply_igm_from_param(param):
+    """
+    ``add_igm`` flag for `~eazy.photoz.TemplateGrid` from the ``APPLY_IGM`` 
+    parameter.
+    
+    With ``APPLY_IGM = y`` the templates are attenuated by their ``igm`` 
+    model: ``IGM_SCALE_TAU`` scales the Inoue+14 IGM optical depth and 
+    ``ADD_CGM`` adds the Asada+24 CGM damping wing independently of it 
+    (``IGM_SCALE_TAU = 0`` with ``ADD_CGM = y`` gives the CGM only).  With
+    ``APPLY_IGM = n`` neither the IGM nor the CGM is applied.
+    
+    Parameters
+    ----------
+    param : `eazy.param.EazyParam`
+        Parameters
+    
+    Returns
+    -------
+    add_igm : bool
+    """
+    value = param.params.get('APPLY_IGM', 'y')
+    if isinstance(value, bytes):
+        value = value.decode('utf-8')
+    
+    return value in utils.TRUE_VALUES
+
+
+def _integrate_tempfilt(itemp, templ, zgrid, RES, f_numbers, add_igm, galactic_ebv, Eb, filters, redshift_type=None):
     """
     For multiprocessing filter integration
+    
+    ``redshift_type`` is the rule for the slice(s) of redshift-dependent 
+    templates (default `eazy.photoz.TEMPLATE_REDSHIFT_TYPE`).
     """
     import astropy.units as u
+    redshift_type = check_template_redshift_type(redshift_type)
     if filters is None:
         all_filters = np.load(RES+'.npy', allow_pickle=True)[0]
         filters = [all_filters[fnum] for fnum in f_numbers]
@@ -6628,7 +6747,7 @@ def _integrate_tempfilt(itemp, templ, zgrid, RES, f_numbers, add_igm, galactic_e
                                          scale=igmz*F_MW*Fbump, 
                                          z=zgrid[iz], 
                                          include_igm=False, 
-                                         redshift_type=TEMPLATE_REDSHIFT_TYPE)
+                                         redshift_type=redshift_type)
                                          
             tempfilt[iz, ifilt] = fnu
     

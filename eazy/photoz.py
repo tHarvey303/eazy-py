@@ -2349,7 +2349,6 @@ class PhotoZ(object):
 
                 # Fit spline
                 _yi = (fnu_i[clip][so] - fmodel*corr)*inv_sig[clip][so]
-                print('inputs for lstsq: ', np.nansum(_As), np.sum(_yi), np.sum(fmodel), np.sum(corr))
                 _res = np.linalg.lstsq((_As*fmodel*corr).T, _yi, rcond=None)
 
                 scorr_i = _A[:,self.NFILT:][:,nzs].dot(_res[0])

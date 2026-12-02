@@ -1279,6 +1279,19 @@ class PhotoZ(object):
         
         prior_mags = np.asarray(prior_header.split()[2:],dtype=float)
         NZ = len(zgrid)
+        
+        # Prior is zero outside the file's z range, i.e. only the floor.
+        # The tolerance allows for float32 rounding of the z grid.
+        prior_zr = (prior_raw[0,0], prior_raw[-1,0])
+        ztol = 1.e-5*(1 + np.asarray(zgrid))
+        outside = (zgrid < prior_zr[0] - ztol) | (zgrid > prior_zr[1] + ztol)
+        if outside.sum() > 0:
+            msg = (f'Prior file {prior_file} covers z = {prior_zr[0]:.3f} - '
+                   f'{prior_zr[1]:.3f} but the redshift grid spans '
+                   f'{np.min(zgrid):.3f} - {np.max(zgrid):.3f}: the prior is '
+                   f'set to the floor value at {outside.sum()} grid points')
+            warnings.warn(msg, AstropyUserWarning)
+            
         prior_data = np.zeros((NZ, len(prior_mags)))
                                    
         for i in range(prior_data.shape[1]):

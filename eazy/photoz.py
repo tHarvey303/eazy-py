@@ -1035,7 +1035,7 @@ class PhotoZ(object):
             warnings.warn(msg, AstropyUserWarning)
 
 
-    def set_sys_err(self, positive=True, in_place=True):
+    def set_sys_err(self, positive=True, in_place=True, update_tef_lnp=True):
         r"""
         Include systematic error in uncertainties from `param['SYS_ERR']`.
         
@@ -1046,12 +1046,19 @@ class PhotoZ(object):
         
         in_place : bool
             Set `efnu` attribute.  Or if False, return array as below.
+        
+        update_tef_lnp : bool
+            If `in_place` and the `tef_lnp` attribute exists, recompute it 
+            with the new `efnu` (`~eazy.photoz.PhotoZ.compute_tef_lnp`).
             
         Returns
         -------
         efnu : array            
             Full uncertainty: 
             :math:`\mathrm{efnu}^2 = \mathrm{efnu\_orig}^2 + (\mathrm{SYS\_ERR}*\mathrm{fnu})^2`
+            
+            Entries that are missing (``ok_data = False``, once that has been
+            set) keep the ``NOT_OBS_THRESHOLD - 9`` value.
         
         """
         if positive:
@@ -1061,11 +1068,18 @@ class PhotoZ(object):
             efnu = np.sqrt(self.efnu_orig**2 + 
                             (self.param['SYS_ERR']*self.fnu)**2)
         
+        # Keep missing data masked: the square would make negative 
+        # placeholder uncertainties positive
+        if hasattr(self, 'ok_data'):
+            efnu[~self.ok_data] = self.param['NOT_OBS_THRESHOLD'] - 9
+            
         if self.param['VERBOSITY'] > 0:
             print(f"Set sys_err = {self.param['SYS_ERR']:.02f} (positive={positive})")
             
         if in_place:
             self.efnu = efnu.astype(self.ARRAY_DTYPE)
+            if update_tef_lnp & hasattr(self, 'tef_lnp'):
+                self.compute_tef_lnp(in_place=True)
         else:
             return efnu.astype(self.ARRAY_DTYPE)
 
@@ -2093,10 +2107,11 @@ class PhotoZ(object):
         if verbose:
             print('`error_residuals`: force uncertainties to match residuals')
             
-        self.set_sys_err(positive=True, in_place=True)
+        self.set_sys_err(positive=True, in_place=True, update_tef_lnp=False)
 
-        # residual
-        r = np.abs(self.fmodel - self.fnu*self.ext_redden*self.zp)
+        # residual in the units of fnu, efnu, i.e. without ext_redden*zp, 
+        # which the fit applies to both
+        r = np.abs(self.fmodel/(self.ext_redden*self.zp) - self.fnu)
         
         # Update where residual larger than uncertainty
         upd = (self.efnu > 0) & (self.fnu > self.param['NOT_OBS_THRESHOLD'])
@@ -2106,6 +2121,9 @@ class PhotoZ(object):
         self.error_residuals_update = upd
         
         self.efnu[upd] = r[upd]/level #np.sqrt(var_new[upd])
+        
+        if hasattr(self, 'tef_lnp'):
+            self.compute_tef_lnp(in_place=True)
 
 
     def _check_uncertainties(self, apply_correction=False):

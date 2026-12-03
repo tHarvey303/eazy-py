@@ -18,12 +18,16 @@ Demonstration below on fitting time over 4 cores on a 100,000 galaxy catalogue w
 
 .. image:: https://github.com/tHarvey303/eazy-py/blob/master/scripts/numba_performance.png
 
+I also fixed a number of minor bugs in the upstream implementation, such as the application of the systematic error term twice in the stellar template fitting. 
+
 Documentation will be here: https://eazy-py.readthedocs.io/, though it's essentially just the module API for now.
 
 Templates and filter files still here: https://github.com/gbrammer/eazy-photoz/.
 
 .. note::
     Please submit any questions/comments/problems you have through the `Issues <https://github.com/gbrammer/eazy-py/issues>`_ interface.
+
+
 
 Installation instructions
 ~~~~~~~~~~~~~~~~~~~~~~~~~

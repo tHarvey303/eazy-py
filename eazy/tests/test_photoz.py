@@ -436,8 +436,10 @@ def test_fit_stars():
     """
     Fit phoenix star library for Star/Galaxy separation
     """
+    # SYS_ERR counted once, as in the galaxy fit (was 3191.3662 with SYS_ERR
+    # counted twice before the audit A2 fix)
     res = ez.fit_phoenix_stars()
-    assert np.allclose(ez.star_chi2[0, 0], 3191.3662)
+    assert np.allclose(ez.star_chi2[0, 0], 4538.5347)
 
     sub_index = np.array([0, 1])
     sub_bool = np.zeros(ez.NOBJ, dtype=bool)
@@ -448,7 +450,7 @@ def test_fit_stars():
         assert "subset" in res
         assert res["star_min_ix"].shape == (2,)
         assert res["star_tnorm"].shape == (2, ez.NSTAR)
-        assert np.allclose(res["star_chi2"][0, 0], 3191.3662)
+        assert np.allclose(res["star_chi2"][0, 0], 4538.5347)
 
 
 def test_photoz_figures():

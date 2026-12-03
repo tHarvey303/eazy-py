@@ -95,6 +95,9 @@ def write_hdf5(pzobj, h5file='test.hdf5', include_fit_coeffs=False, include_temp
         # Parameters
         for k in pzobj.param.params:
             grp.attrs[k] = pzobj.param.params[k]
+        
+        # Template redshift rule actually used for tempfilt
+        grp.attrs['TEMPLATE_REDSHIFT_TYPE'] = pzobj.tempfilt_redshift_type
             
         dset = grp.create_dataset('tempfilt', data=pzobj.tempfilt.tempfilt)
         dset = grp.create_dataset('tempfilt_scale', data=pzobj.tempfilt.scale)
@@ -145,6 +148,21 @@ def cat_from_hdf5(h5file):
                                       f['cat/err_columns'].asstr(),
                                       f['cat/zp'][:]**0,
                                       f['cat/f_numbers'][:])
+    
+    # Columns already named F<N> / E<N> are found directly by 
+    # `PhotoZ.read_catalog`, so drop their identity translations, which 
+    # would otherwise be counted a second time (doubling NFILT)
+    trans_map = dict(zip(trans['column'], trans['trans']))
+    identity = []
+    for i in range(0, len(trans), 2):
+        fc, ec = trans['column'][i], trans['column'][i+1]
+        if (trans_map[fc] == fc) & (trans_map[ec] == ec):
+            if fc.replace('F', 'E') == ec:
+                identity += [fc, ec]
+    
+    if len(identity) > 0:
+        keep = np.array([c not in identity for c in trans['column']])
+        trans = trans[keep]
     
     return cat, trans
 
@@ -481,11 +499,17 @@ class Viewer(object):
         SEDs and refitting at other redshifts.
         """
 
+        # Files written before TEMPLATE_REDSHIFT_TYPE was stored use the 
+        # module default
+        rtype = photoz.check_template_redshift_type(
+                    self.param.params.get('TEMPLATE_REDSHIFT_TYPE', None))
+        
         with h5py.File(self.h5file, 'r') as f:
             self.tempfilt = photoz.TemplateGrid(self.zgrid, self.templates, 
                                     RES=self.param['FILTERS_RES'], 
                                     f_numbers=self.f_numbers, 
-                                    add_igm=self.param['IGM_SCALE_TAU'],
+                                    add_igm=photoz.apply_igm_from_param(self.param),
+                                    redshift_type=rtype,
                                 galactic_ebv=self.MW_EBV,
                                 Eb=self.param['SCALE_2175_BUMP'], 
                                 n_proc=1, cosmology=self.cosmology, 
@@ -575,7 +599,13 @@ class Viewer(object):
         efnu_i = np.sqrt(
             efnu_orig**2 + (self.param['SYS_ERR'] * np.maximum(fnu_i, 0.))**2
         )
-        
+
+        # Same missing-data mask as `PhotoZ.set_sys_err`
+        with np.errstate(invalid='ignore'):
+            missing = ~(efnu_orig > 0) | ~ok_i
+
+        efnu_i[missing] = self.param['NOT_OBS_THRESHOLD'] - 9
+
         return z_i, fnu_i, efnu_i, ra_i, dec_i, chi2_i, zspec_i, ok_i
 
 

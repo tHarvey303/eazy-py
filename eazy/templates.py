@@ -407,7 +407,7 @@ class Template():
     
     igm = None
     
-    def __init__(self, file=None, name=None, arrays=None, sp=None, meta={}, to_angstrom=1., velocity_smooth=0, norm_filter=None, resample_wave=None, fits_column='flux', redfunc=Redden(), redshifts=[0], verbose=True, flux_unit=(u.L_sun/u.Angstrom), **kwargs):
+    def __init__(self, file=None, name=None, arrays=None, sp=None, meta={}, to_angstrom=1., velocity_smooth=0, norm_filter=None, resample_wave=None, fits_column='flux', redfunc=None, redshifts=[0], verbose=True, flux_unit=(u.L_sun/u.Angstrom), **kwargs):
         """
         Template object.
 
@@ -443,14 +443,23 @@ class Template():
         fits_column : str
             Column name of the flux column if arrays read from a ``file``
 
-        redfunc : `eazy.templates.Redden`
-            Object to apply additional reddening.  
+        redfunc : `eazy.templates.Redden`, None
+            Object to apply additional reddening.  If None (default), a new
+            ``Redden()`` instance (no reddening) is created for this template,
+            so that templates do not share (and mutate) one default object.
 
         redshifts : array-like
             Redshift grid for redshift-dependent templates
 
         flux_unit : `astropy.units.core.Unit`
-            Units of ``flux`` array.
+            Units of ``flux`` array.  If ``flux`` is read with explicit units
+            (an `astropy.units.Quantity` in ``arrays`` or a FITS/ECSV column
+            with a ``unit``), the flux is converted to f-lambda: flux 
+            densities (f-nu or f-lambda) to
+            ``erg / s / cm2 / Angstrom`` and luminosity densities (L-nu or 
+            L-lambda) to ``L_sun / Angstrom``, using
+            `astropy.units.spectral_density` on the template wavelengths.
+            Arrays without units are used as f-lambda unchanged.
 
         Attributes
         ----------
@@ -492,6 +501,10 @@ class Template():
         
         self.orig_table = None
         
+        # Explicit units of the input flux array, applied after the 
+        # wavelength conversion below
+        input_flux_unit = None
+        
         if sp is not None:
             # Prospector        
             self.wave = np.asarray(sp.wave,dtype=float)
@@ -504,6 +517,9 @@ class Template():
             if file.split('.')[-1] in ['fits','csv','ecsv']:
                 tab = Table.read(file)
                 self.wave = tab['wave'].data.astype(float)
+                if getattr(tab['wave'], 'unit', None) is not None:
+                    self.wave = self.wave*tab['wave'].unit
+                    
                 if fits_column not in tab.colnames:
                     msg = (f"'{fits_column}' not in {file}; " +
                            f"available columns are {tab.colnames}.")
@@ -514,7 +530,7 @@ class Template():
                 
                 if hasattr(tab[fits_column], 'unit'):
                     if tab[fits_column].unit is not None:
-                        self.flux_unit = tab[fits_column].unit
+                        input_flux_unit = tab[fits_column].unit
                         
                 # Transpose because FITS tables stored like NWAVE, NZ
                 if self.flux.ndim == 2:
@@ -535,7 +551,7 @@ class Template():
                                  f'arrays[1]: {arrays[1].shape}, ')
                 
             if hasattr(self.flux, 'unit'):
-                self.flux_unit = self.flux.unit
+                input_flux_unit = self.flux.unit
                 
                 if hasattr(self.flux, 'value'):
                     self.flux = self.flux.value
@@ -574,15 +590,10 @@ class Template():
         else:
             self.wave *= to_angstrom
 
-        flam_unit = u.erg/u.second/u.cm**2/u.Angstrom
-        
-        if hasattr(self.flux, 'unit'):
-            if self.flux.unit is not None:
-                equiv = u.equivalencies.spectral_density(self.wave*u.Angstrom)
-                flam = self.flux.to(flam_unit, equivalencies=equiv) 
-                self.flux = flam.value
-            else:
-                self.flux = self.flux.data
+        # Apply explicit flux units, now that wavelengths are in Angstroms
+        if input_flux_unit is not None:
+            self.flux, self.flux_unit = self._convert_flux_unit(self.flux,
+                                                     input_flux_unit)
                 
         # Smoothing   
         if velocity_smooth > 0:
@@ -593,12 +604,54 @@ class Template():
                 
         #self.set_fnu()
          
-        # Reddening function
+        # Reddening function.  Create a new object for each template rather
+        # than sharing a default instance
+        if redfunc is None:
+            redfunc = Redden()
+            
         self.redfunc = redfunc
         _red = self.redden # test to break at init if fails
         
         self.initialize_igm_model(set=True, **kwargs)
 
+    def _convert_flux_unit(self, flux, unit):
+        """
+        Convert a flux array with explicit ``unit`` to f-lambda units on
+        the (Angstrom) ``wave`` grid.
+        
+        Flux densities are converted to ``erg/s/cm2/A`` and luminosity 
+        densities to ``L_sun/A``.  A dimensionless unit is ignored and other
+        units are left unchanged with a warning.
+        
+        Returns
+        -------
+        flux : array
+            Converted flux values (no units)
+        
+        flux_unit : `astropy.units.core.Unit`
+            Unit of the returned flux
+            
+        """
+        unit = u.Unit(unit)
+        if unit == u.dimensionless_unscaled:
+            return flux, self.flux_unit
+        
+        equiv = u.spectral_density(self.wave*u.Angstrom)
+        flam_unit = u.erg/u.second/u.cm**2/u.Angstrom
+        llam_unit = u.L_sun/u.Angstrom
+        
+        for target in [flam_unit, llam_unit]:
+            try:
+                conv = (flux*unit).to(target, equivalencies=equiv)
+                return conv.value, target
+            except (u.UnitConversionError, ValueError, TypeError):
+                continue
+        
+        msg = (f'Template {self.name}: flux unit {unit} is not a flux or '
+               'luminosity density; using the values as f-lambda unchanged.')
+        warnings.warn(msg, AstropyUserWarning)
+        return flux, unit
+        
     def __repr__(self):
         if self.name is None:
             return self.__class__
@@ -1029,14 +1082,70 @@ class Template():
             
             return iz, frac
         elif redshift_type == 'floor':
-            iz = int(np.floor(zint))
+            iz = np.floor(zint).astype(int)
+            if np.ndim(iz) == 0:
+                iz = int(iz)
         else:
             raise ValueError(f"redshift_type ({redshift_type}) must be " + 
                              "'nearest', 'interp', or 'floor'.")
         return iz
 
 
-    def zscale(self, z, scalar=1, include_igm=True, sigmoid_params=(3.5918, 1.8414, 18.001), scale_tau=1., add_cgm=True, **kwargs):
+    def zindex_weights(self, z=0., redshift_type='nearest'):
+        """
+        Vectorized version of `~eazy.templates.Template.zindex` that returns
+        the slice indices and weights for an array of redshifts
+        
+        The template at redshift ``z[i]`` is 
+        ``frac[i]*flux[iz_lo[i],:] + (1-frac[i])*flux[iz_hi[i],:]``, the same 
+        combination used by `~eazy.templates.Template.flux_flam` (and hence
+        by `~eazy.templates.Template.integrate_filter` and the 
+        `~eazy.photoz.TemplateGrid` model grid).  For ``'nearest'`` and 
+        ``'floor'``, ``iz_hi == iz_lo`` and ``frac == 1``.
+        
+        Parameters
+        ----------
+        z : float or array-like
+            Redshift(s)
+        
+        redshift_type : 'nearest', 'interp', 'floor'
+            See `~eazy.templates.Template.zindex`.
+        
+        Returns
+        -------
+        iz_lo, iz_hi : array of int
+            Slice indices
+        
+        frac : array of float
+            Weight of slice ``iz_lo``
+            
+        """
+        z = np.atleast_1d(np.asarray(z, dtype=float))
+        zint = np.interp(z, self.redshifts, np.arange(self.NZ),
+                         left=0, right=self.NZ-1)
+        
+        frac = np.ones(z.shape)
+        if redshift_type == 'nearest':
+            iz_lo = np.round(zint).astype(int)
+            iz_hi = iz_lo
+        elif redshift_type == 'floor':
+            iz_lo = np.floor(zint).astype(int)
+            iz_hi = iz_lo
+        elif redshift_type == 'interp':
+            iz_lo = np.floor(zint).astype(int)
+            iz_hi = np.minimum(iz_lo + 1, self.NZ-1)
+            sub = (z >= self.redshifts[0]) & (iz_lo < self.NZ-1)
+            if sub.sum() > 0:
+                dz = np.diff(self.redshifts)[iz_lo[sub]]
+                frac[sub] = 1. - (z[sub] - self.redshifts[iz_lo[sub]]) / dz
+        else:
+            raise ValueError(f"redshift_type ({redshift_type}) must be " + 
+                             "'nearest', 'interp', or 'floor'.")
+        
+        return iz_lo, iz_hi, frac
+
+
+    def zscale(self, z, scalar=1, include_igm=True, sigmoid_params=None, scale_tau=None, add_cgm=None, **kwargs):
         """Redshift the template and multiply by a scalar.
 
         Parameters
@@ -1050,6 +1159,12 @@ class Template():
         include_igm : bool
             Include Asada (2024) IGM absorption (also can be passed as
             ``apply_igm`` in ``kwargs``.)
+        
+        sigmoid_params, scale_tau, add_cgm : None or values
+            IGM / CGM settings for this call only (passed to 
+            `~eazy.templates.Template.igm_absorption`, along with 
+            ``igm_model`` if in ``kwargs``).  If None, use the settings 
+            of the template's ``igm`` model.  The stored model is not changed.
 
         Returns
         -------
@@ -1059,16 +1174,18 @@ class Template():
         """
         if 'apply_igm' in kwargs:
             include_igm = kwargs['apply_igm']
-            
-            if 'sigmoid_params' in kwargs:
-                sigmoid_params = kwargs['sigmoid_params']
-            if 'add_cgm' in kwargs:
-                add_cgm = kwargs['add_cgm']
-            if 'scale_tau' in kwargs:
-                scale_tau = kwargs['scale_tau']
+        
+        igm_kwargs = {}
+        for k, v in zip(['sigmoid_params', 'scale_tau', 'add_cgm'],
+                        [sigmoid_params, scale_tau, add_cgm]):
+            if v is not None:
+                igm_kwargs[k] = v
+        
+        if 'igm_model' in kwargs:
+            igm_kwargs['igm_model'] = kwargs['igm_model']
             
         if include_igm:
-            igmz = self.igm_absorption(z)
+            igmz = self.igm_absorption(z, **igm_kwargs)
         else:
             igmz = 1.
         
@@ -1113,6 +1230,7 @@ class Template():
         
         kwargs : dict
             Keywords passed to `eazy.templates.Template.igm_absorption`
+            (IGM settings for this call only)
 
         Returns
         -------
@@ -1192,7 +1310,31 @@ class Template():
         return igm
 
 
-    def igm_absorption(self, z, **kwargs):
+    def igm_settings(self):
+        """
+        Keywords that reproduce the current ``igm`` model with
+        `~eazy.templates.Template.initialize_igm_model`
+        """
+        try:
+            from . import igm as igm_module
+        except ImportError:
+            from eazy import igm as igm_module
+        
+        if self.igm is None:
+            return {}
+        
+        if isinstance(self.igm, igm_module.Asada24):
+            settings = {'igm_model': 'Asada24', 
+                        'sigmoid_params': self.igm.sigmoid_params,
+                        'add_cgm': self.igm.add_cgm}
+        else:
+            settings = {'igm_model': 'Inoue14'}
+        
+        settings['scale_tau'] = self.igm.scale_tau
+        return settings
+
+
+    def igm_absorption(self, z, set_igm=False, **kwargs):
         """
         Compute IGM absorption
         
@@ -1201,12 +1343,19 @@ class Template():
         z : float
             Redshift to use for IGM absorption factors
         
+        set_igm : bool
+            If IGM keywords are given in ``kwargs``, store the resulting model
+            as the template ``igm`` attribute.  By default (False) the 
+            keywords only apply to this call and the stored model is 
+            unchanged.
+        
         igm_model : str ('Asada24', 'Inoue14')
             IGM model to use `~eazy.igm.Asada24` or ``~eazy.igm.Inoue14``
         
         kwargs : dict
-            Keywords passed to the initialization of the IGM model object, e.g.,
-            ``scale_tau``.
+            Keywords passed to the initialization of the IGM model object, 
+            e.g., ``scale_tau``, ``add_cgm``, ``sigmoid_params``.  Settings
+            not given are taken from the current ``igm`` model.
 
         Returns
         -------
@@ -1214,16 +1363,18 @@ class Template():
             Linear IGM absorption as a function of wavelength
         
         """
-        # Do we need to initialize the IGM object?
+        if self.igm is None:
+            # Default model, stored
+            self.initialize_igm_model(set=True)
+            
+        # Temporary (or explicitly stored) model with modified settings?
         args = ["igm_model", "sigmoid_params", "scale_tau", "add_cgm"]
-        initialize_igm_object = self.igm is None
-        for k in args:
-            if k in kwargs:
-                initialize_igm_object = True
-                break
+        overrides = {k: kwargs[k] for k in args if k in kwargs}
         
-        if initialize_igm_object:
-            igm = self.initialize_igm_model(**kwargs)
+        if len(overrides) > 0:
+            igm_kwargs = self.igm_settings()
+            igm_kwargs.update(overrides)
+            igm = self.initialize_igm_model(set=set_igm, **igm_kwargs)
         else:
             igm = self.igm
 

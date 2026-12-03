@@ -10,7 +10,7 @@ SMOOTH_SIGMA         100.               # Gaussian sigma (in Angstroms) to smoot
 
 ## Templates
 TEMPLATES_FILE       templates/fsps_full/tweak_fsps_QSF_12_v3.param # Template definition file
-TEMPLATE_COMBOS      a                  # Template combination options:
+TEMPLATE_COMBOS      a                  # Template combination options (not used by eazy-py, which always fits all templates simultaneously):
                                         #         1 : one template at a time
                                         #         2 : two templates, read allowed combinations from TEMPLATES_FILE
                                         #        -2 : two templates, all permutations
@@ -20,12 +20,19 @@ WAVELENGTH_FILE      templates/uvista_nmf/lambda.def # Wavelength grid definitio
 TEMP_ERR_FILE        templates/uvista_nmf/template_error_10.def # Template error definition file
 TEMP_ERR_A2          0.20               # Template error amplitude
 SYS_ERR              0.01               # Systematic flux error (% of flux)
-APPLY_IGM            y                  # Apply Madau 1995 IGM absorption
-IGM_SCALE_TAU        1.0                # Scale factor times Inoue14 IGM tau
-ADD_CGM              y                  # Add Asada24 CGM damping wing absorption
+APPLY_IGM            y                  # Apply IGM absorption (and the CGM if ADD_CGM); n switches off both
+IGM_SCALE_TAU        1.0                # Scale factor times Inoue14 IGM tau (does not scale the CGM)
+ADD_CGM              y                  # Add Asada24 CGM damping wing absorption (z >= 6 only, abrupt switch-on at z=6)
 SIGMOID_PARAM1       3.5918             # Sigmoid func parameter (A) for the N_HI-z relation in Asada24
 SIGMOID_PARAM2       1.8414             # Sigmoid func parameter (a) for the N_HI-z relation in Asada24
 SIGMOID_PARAM3       18.001             # Sigmoid func parameter (C) for the N_HI-z relation in Asada24
+
+#TEMPLATE_REDSHIFT_TYPE nearest         # Slice rule for redshift-dependent templates (e.g. sfhz): nearest, floor or interp.
+                                        # If not set, eazy.photoz.TEMPLATE_REDSHIFT_TYPE ('nearest') is used.  Applies to
+                                        # tempfilt and to the post-fit products (rest-frame fluxes, SPS parameters, show_fit).
+                                        # With 'nearest' the template switches abruptly to the next slice at the mid-points
+                                        # between slice redshifts, and z_ml piles up just below these points (corr_sfhz_13:
+                                        # z = 4.501, 5.719, 7.207, 9.024).  'interp' interpolates linearly between slices.
 
 
 FITTER               nnls               # Template fit mode
@@ -48,14 +55,14 @@ CATALOG_FILE         hdfn_fs99_eazy.cat # Catalog data file
 CATALOG_FORMAT       ascii.commented_header # Format if not FITS
 MAGNITUDES           n                  # Catalog photometry in magnitudes rather than f_nu fluxes
 NOT_OBS_THRESHOLD    -90                # Ignore flux point if <NOT_OBS_THRESH
-N_MIN_COLORS         5                  # Require N_MIN_COLORS to fit
+N_MIN_COLORS         2                  # Minimum number of valid bands (ok_data) required to fit an object (eazy-py has always used 2)
 ARRAY_NBITS          32                 # Bit depth of internally-created arrays
 
 ## Output Files
 OUTPUT_DIRECTORY     OUTPUT             # Directory to put output files in
 MAIN_OUTPUT_FILE     photz              # Main output file, .zout
 PRINT_ERRORS         y                  # Print 68, 95 and 99% confidence intervals (deprecated in eazypy)
-CHI2_SCALE           1.0                # Scale ML Chi-squared values to improve confidence intervals
+CHI2_SCALE           1.0                # Scale ML Chi-squared values to improve confidence intervals (not used by eazy-py)
 VERBOSE_LOG          y                  # Dump information from the run into [MAIN_OUTPUT_FILE].param (deprecated in eazypy)
 OBS_SED_FILE         n                  # Write out observed SED/object, .obs_sed (deprecated in eazypy)
 TEMP_SED_FILE        n                  # Write out best template fit/object, .temp_sed (deprecated in eazypy)
@@ -63,7 +70,7 @@ POFZ_FILE            n                  # Write out Pofz/object, .pz (deprecated
 BINARY_OUTPUT        y                  # Save OBS_SED, TEMP_SED, PZ in binary format to read with e.g IDL (deprecated in eazypy)
 
 ## Redshift / Mag prior
-APPLY_PRIOR          y                  # Apply apparent magnitude prior
+APPLY_PRIOR          y                  # Apply apparent magnitude prior (eazy-py: controlled by the `prior` argument of fit_catalog; a mismatch is warned about)
 PRIOR_FILE           templates/prior_F160W_TAO.dat # File containing prior grid
 PRIOR_FILTER         205                 # Filter from FILTER_RES corresponding to the columns in PRIOR_FILE
 PRIOR_ABZP           25.0               # AB zeropoint of fluxes in catalog.  Needed for calculating apparent mags!
@@ -72,9 +79,9 @@ PRIOR_FLOOR          1.e-2
 ## Redshift Grid
 FIX_ZSPEC            n                  # Fix redshift to catalog zspec
 Z_MIN                0.01               # Minimum redshift
-Z_MAX                12.0                # Maximum redshift
+Z_MAX                12.0                # Maximum redshift (exclusive: the grid stops at the last step below Z_MAX)
 Z_STEP               0.01               # Redshift step size
-Z_STEP_TYPE          1                  #  0 = ZSTEP, 1 = Z_STEP*(1+z) (deprecated in eazypy; only type=1)
+Z_STEP_TYPE          1                  #  0 = ZSTEP, 1 = Z_STEP*(1+z); other values raise an error
 
 ## Zeropoint Offsets
 GET_ZP_OFFSETS       n                  # Look for zphot.zeropoint file and compute zeropoint offsets (deprecated in eazypy)
@@ -84,8 +91,8 @@ ZP_OFFSET_TOL        1.e-4              # Tolerance for iterative fit for zeropo
 REST_FILTERS         ---                # Comma-separated list of rest frame filters to compute
 RF_PADDING           1000.              # Padding (Ang) for choosing observed filters around specified rest-frame pair.
 RF_ERRORS            n                  # Compute RF color errors from p(z)
-Z_COLUMN             z_peak             # Redshift to use for rest-frame color calculation (z_a, z_p, z_m1, z_m2, z_peak)
-USE_ZSPEC_FOR_REST   y                  # Use z_spec when available for rest-frame colors
+Z_COLUMN             z_peak             # Redshift to use for rest-frame color calculation (z_a, z_p, z_m1, z_m2, z_peak) (not used by eazy-py)
+USE_ZSPEC_FOR_REST   y                  # Use z_spec when available for rest-frame colors (not used by eazy-py)
 READ_ZBIN            n                  # Get redshifts from OUTPUT_DIRECTORY/MAIN_OUTPUT_FILE.zbin rather than fitting them. (deprecated in eazypy)
 
 ## Cosmology

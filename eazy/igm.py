@@ -31,7 +31,9 @@ class Asada24(object):
 
         add_cgm : bool
             Add the additional LyA damping absorption at z>6 as described in Asada+24.
-            If False, the transmission will be identical to Inoue+2014
+            If False, the transmission will be identical to Inoue+2014.  The CGM
+            term does not depend on ``scale_tau``, so ``scale_tau=0`` with
+            ``add_cgm=True`` gives the CGM damping wing only.
 
         .. plot::
             :include-source:
@@ -114,7 +116,8 @@ class Asada24(object):
         """
 
         lam_rest = lam / (1 + z)
-        nu_rest = 3e18 / lam_rest
+        # Exact c in A/s, consistent with nu_lya in sigma_a (c / 1215.67 A)
+        nu_rest = 2.99792458e18 / lam_rest
 
         tau = np.zeros(len(lam))
 
@@ -318,9 +321,15 @@ class Asada24(object):
         tau_LC = self.tLCLAF(z, lobs) + self.tLCDLA(z, lobs)
         tau_clip = 0.0
 
+        # scale_tau scales the Inoue+14 (Lyman series + continuum) part only
         igmz = np.exp(-self.scale_tau * (tau_LC + tau_LS + tau_clip))
 
         if self.add_cgm:
+            # Model choice of Asada+24: the CGM column is only defined for
+            # z >= 6, so the damping wing switches on abruptly at z = 6 
+            # (log N_HI jumps from "zero" to sigmoid(6) = A/2 + C = 19.8 for 
+            # the default parameters; ~0.1 mag in VIS for a flat-f_nu source).
+            # Kept as is for consistency with the published model.
             if z < 6:
                 tau_C = 0.0
             else:

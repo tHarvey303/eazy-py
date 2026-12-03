@@ -213,6 +213,33 @@ def test_edge_zml(edge_state):
     assert np.all(np.diff(zlim[[10, 11, 12, 13]], axis=1) >= 0)
 
 
+def test_flat_chi2_no_zml(ez):
+    """
+    C1 follow-up: an object whose chi2 is the same at every redshift (zero
+    model everywhere, e.g. S/N <= 0 in all bands) has no z_ml and no
+    percentiles, rather than an edge z_ml with percentiles of the prior.
+    """
+    chi2_orig = ez.chi2_fit.copy()
+    try:
+        chi2 = np.array(ez.chi2_fit)
+        k = 14
+        chi2[k] = 37.
+        ez.chi2_fit = chi2.astype(ez.ARRAY_DTYPE)
+        ez.evaluate_zml(prior=False, beta_prior=False)
+
+        assert not ez.has_zinfo[k]
+        assert ez.zml[k] == -1
+        assert ez.zml_edge[k] == 0
+        assert np.all(ez.pz_percentiles([16, 50, 84])[k] == 0)
+
+        fitted = _has_chi2(ez)
+        fitted[k] = False
+        assert np.all(ez.has_zinfo[fitted] | (np.ptp(chi2[fitted], axis=1) == 0))
+    finally:
+        ez.chi2_fit = chi2_orig
+        ez.evaluate_zml(prior=False, beta_prior=False)
+
+
 def test_edge_fit_at_zbest(edge_state):
     """
     C1 / C11: python and numba fit_at_zbest and rest-frame fluxes both fit

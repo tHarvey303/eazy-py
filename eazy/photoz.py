@@ -2038,7 +2038,8 @@ class PhotoZ(object):
         (``has_chi2``) get the redshift of maximum `lnp`, which is the edge
         grid value ``zgrid[0]`` or ``zgrid[-1]`` when the maximum is at
         an edge of the grid (flagged by ``zml_edge = -1 / +1``).  Objects
-        that were not fit get ``zml = -1`` and ``zml_edge = 0``.
+        that were not fit, or whose chi2 does not depend on redshift
+        (`has_zinfo` False), get ``zml = -1`` and ``zml_edge = 0``.
         """
         #izbest = np.argmin(self.chi2_fit, axis=1)
         izbest = self.izbest*1
@@ -2051,8 +2052,9 @@ class PhotoZ(object):
                                                 beta_prior=beta_prior,
                                         clip_wavelength=clip_wavelength)
         
-        self.zml[~has_chi2] = -1
-        self.zml_edge[~has_chi2] = 0
+        has_zinfo = self.has_zinfo
+        self.zml[~has_zinfo] = -1
+        self.zml_edge[~has_zinfo] = 0
         
         self.ZML_WITH_PRIOR = prior
         self.ZML_WITH_BETA_PRIOR = beta_prior
@@ -4160,7 +4162,8 @@ class PhotoZ(object):
         zml : array (NOBJ)
             Redshift where lnp is maximized.  If the maximum is at the first
             or last grid point, this is ``zgrid[0]`` or ``zgrid[-1]``.  
-            Objects that were not fit get -1.
+            Objects that were not fit or without redshift information
+            (`has_zinfo` False) get -1.
         
         maxlnp : array (NOBJ) 
             Maximum of lnp (0 for objects that were not fit)
@@ -4187,14 +4190,17 @@ class PhotoZ(object):
         lnpmax = np.zeros_like(zbest)
         lnpmax[has_chi2] = self.lnp[self.idx[has_chi2], izmax[has_chi2]]
         
-        zbest[~has_chi2] = -1
+        # No maximum for objects without a fit or whose chi2 does not 
+        # depend on redshift (`has_zinfo`)
+        has_zinfo = self.has_zinfo
+        zbest[~has_zinfo] = -1
         
         zml_edge = np.zeros(self.NOBJ, dtype=np.int8)
-        zml_edge[has_chi2 & (izmax == 0)] = -1
-        zml_edge[has_chi2 & (izmax == self.NZ-1)] = 1
+        zml_edge[has_zinfo & (izmax == 0)] = -1
+        zml_edge[has_zinfo & (izmax == self.NZ-1)] = 1
         self.zml_edge = zml_edge
         
-        mask = (izmax > 0) & (izmax < self.NZ-1) & has_chi2
+        mask = (izmax > 0) & (izmax < self.NZ-1) & has_zinfo
         
         if mask.sum() == 0:
             return zbest, lnpmax
@@ -4242,6 +4248,23 @@ class PhotoZ(object):
         del(_m)
         
         return zbest, lnpmax
+
+
+    @property
+    def has_zinfo(self):
+        """
+        Objects that were fit and whose `chi2_fit` depends on redshift.
+
+        An object whose best-fit model is zero at every redshift (e.g., 
+        S/N <= 0 in every band) has the same chi-squared, 
+        ``sum((fnu/efnu)**2)``, at all redshifts.  Its likelihood carries no 
+        redshift information: `lnp` is then just the prior (and template 
+        error) term, and ``zml = -1`` with blank `pz_percentiles` as for 
+        objects that were not fit.
+        """
+        chi2 = self.chi2_fit
+        has_chi2 = (chi2 != 0).sum(axis=1) > 0
+        return has_chi2 & (chi2.max(axis=1) > chi2.min(axis=1))
 
 
     @property
@@ -4382,7 +4405,8 @@ class PhotoZ(object):
         zlimits : (NOBJ, M) array
             Where `M` is the number of `percentiles` requested.  Computed
             for all objects that were fit (including those whose P(z) peaks
-            at an edge of the grid); zero for objects that were not fit.
+            at an edge of the grid); zero for objects that were not fit or
+            without redshift information (`has_zinfo` False).
             
         """
         import scipy.interpolate 
@@ -4399,8 +4423,8 @@ class PhotoZ(object):
         zr = [self.param['Z_MIN'], self.param['Z_MAX']]
         zgrid_zoom = utils.log_zgrid(zr=zr,dz=self.param['Z_STEP']/oversample)
                 
-        # Objects that were fit
-        ok = (self.chi2_fit != 0).sum(axis=1) > 0 
+        # Objects that were fit and have redshift information
+        ok = self.has_zinfo
         if selection is not None:
             ok &= selection
         

@@ -23,6 +23,17 @@ from .. import templates
 from .. import photoz
 from .. import igm as igm_module
 
+
+@pytest.fixture(scope="module", autouse=True)
+def _audit_fixes_on():
+    """
+    These tests check the audit fixes, which are optional (`eazy.fixes`)
+    """
+    from .. import fixes
+    with fixes.audit_fixes(True):
+        yield
+
+
 # Power-law UV slopes of the three slices of the toy template
 SLICE_BETAS = [-2.5, -1.0, 0.5]
 SLICE_REDSHIFTS = [0.0, 4.0, 8.0]

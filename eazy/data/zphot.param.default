@@ -8,6 +8,10 @@ FILTER_FORMAT        1                  # Format of FILTERS_RES file -- 0: energ
 SMOOTH_FILTERS       n                  # Smooth filter curves with Gaussian (deprecated in eazypy)
 SMOOTH_SIGMA         100.               # Gaussian sigma (in Angstroms) to smooth filters
 
+## Bug fixes
+#AUDIT_FIXES          n                  # y: apply the eazy-py audit bug fixes (see eazy/fixes.py).  n: reproduce
+                                        # upstream eazy-py exactly.  If not set, eazy.fixes.AUDIT_FIXES (False) is used.
+
 ## Templates
 TEMPLATES_FILE       templates/fsps_full/tweak_fsps_QSF_12_v3.param # Template definition file
 TEMPLATE_COMBOS      a                  # Template combination options (not used by eazy-py, which always fits all templates simultaneously):

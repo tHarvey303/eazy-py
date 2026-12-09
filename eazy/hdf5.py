@@ -11,6 +11,7 @@ except:
 from . import photoz
 from . import param
 from . import utils
+from . import fixes
 from . import templates as templates_code
 
 def write_hdf5(pzobj, h5file='test.hdf5', include_fit_coeffs=False, include_templates=True, verbose=True):
@@ -97,7 +98,8 @@ def write_hdf5(pzobj, h5file='test.hdf5', include_fit_coeffs=False, include_temp
             grp.attrs[k] = pzobj.param.params[k]
         
         # Template redshift rule actually used for tempfilt
-        grp.attrs['TEMPLATE_REDSHIFT_TYPE'] = pzobj.tempfilt_redshift_type
+        if pzobj.audit_fixes:
+            grp.attrs['TEMPLATE_REDSHIFT_TYPE'] = pzobj.tempfilt_redshift_type
             
         dset = grp.create_dataset('tempfilt', data=pzobj.tempfilt.tempfilt)
         dset = grp.create_dataset('tempfilt_scale', data=pzobj.tempfilt.scale)
@@ -151,7 +153,15 @@ def cat_from_hdf5(h5file):
     
     # Columns already named F<N> / E<N> are found directly by 
     # `PhotoZ.read_catalog`, so drop their identity translations, which 
-    # would otherwise be counted a second time (doubling NFILT)
+    # would otherwise be counted a second time (doubling NFILT).  (audit 
+    # B13; not needed without the fixes, where `read_catalog` uses the 
+    # upstream column matching)
+    with h5py.File(h5file,'r') as f:
+        file_fixes = dict(f['fit'].attrs) if 'fit' in f else {}
+        
+    if not fixes.from_param(file_fixes):
+        return cat, trans
+        
     trans_map = dict(zip(trans['column'], trans['trans']))
     identity = []
     for i in range(0, len(trans), 2):
@@ -192,7 +202,7 @@ def param_from_hdf5(h5file):
     return params
 
 
-def templates_from_hdf5(h5file, igm_kwargs={}, verbose=False):
+def templates_from_hdf5(h5file, igm_kwargs={}, verbose=False, audit_fixes=None):
     """
     Read list of templates
     
@@ -226,6 +236,7 @@ def templates_from_hdf5(h5file, igm_kwargs={}, verbose=False):
                 arrays=(wave, flux), 
                 name=name, 
                 redshifts=redshifts,
+                audit_fixes=audit_fixes,
                 **igm_kwargs,
             )
             templates.append(templ_i)
@@ -372,7 +383,8 @@ class Viewer(object):
         self.templates = templates_from_hdf5(
             h5file,
             igm_kwargs=self.param.igm_kwargs,
-            verbose=verbose
+            verbose=verbose,
+            audit_fixes=self.audit_fixes
         )
         self.NTEMP = len(self.templates)
         
@@ -493,6 +505,15 @@ class Viewer(object):
             return data
 
 
+    @property
+    def audit_fixes(self):
+        """
+        Audit fixes switch of the stored run (``AUDIT_FIXES`` parameter, or
+        `eazy.fixes.AUDIT_FIXES` for files written without it)
+        """
+        return fixes.from_param(self.param)
+        
+        
     def set_tempfilt(self):
         """
         Generate the `eazy.photoz.TemlpateGrid` object needed for plotting
@@ -501,15 +522,21 @@ class Viewer(object):
 
         # Files written before TEMPLATE_REDSHIFT_TYPE was stored use the 
         # module default
-        rtype = photoz.check_template_redshift_type(
+        if self.audit_fixes:
+            rtype = photoz.check_template_redshift_type(
                     self.param.params.get('TEMPLATE_REDSHIFT_TYPE', None))
+            add_igm = photoz.apply_igm_from_param(self.param)
+        else:
+            rtype = None
+            add_igm = self.param['IGM_SCALE_TAU']
         
         with h5py.File(self.h5file, 'r') as f:
             self.tempfilt = photoz.TemplateGrid(self.zgrid, self.templates, 
                                     RES=self.param['FILTERS_RES'], 
                                     f_numbers=self.f_numbers, 
-                                    add_igm=photoz.apply_igm_from_param(self.param),
+                                    add_igm=add_igm,
                                     redshift_type=rtype,
+                                    audit_fixes=self.audit_fixes,
                                 galactic_ebv=self.MW_EBV,
                                 Eb=self.param['SCALE_2175_BUMP'], 
                                 n_proc=1, cosmology=self.cosmology, 
@@ -600,11 +627,12 @@ class Viewer(object):
             efnu_orig**2 + (self.param['SYS_ERR'] * np.maximum(fnu_i, 0.))**2
         )
 
-        # Same missing-data mask as `PhotoZ.set_sys_err`
-        with np.errstate(invalid='ignore'):
-            missing = ~(efnu_orig > 0) | ~ok_i
+        # Same missing-data mask as `PhotoZ.set_sys_err` (audit A9)
+        if self.audit_fixes:
+            with np.errstate(invalid='ignore'):
+                missing = ~(efnu_orig > 0) | ~ok_i
 
-        efnu_i[missing] = self.param['NOT_OBS_THRESHOLD'] - 9
+            efnu_i[missing] = self.param['NOT_OBS_THRESHOLD'] - 9
 
         return z_i, fnu_i, efnu_i, ra_i, dec_i, chi2_i, zspec_i, ok_i
 

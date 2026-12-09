@@ -142,9 +142,72 @@ def _nnls_numba(A, b):
 
 
 @numba.njit(cache=True, fastmath=FASTMATH_SAFE)
-def _template_lsq_core(fnu_i, efnu_i, Ain, TEFz, zp, renorm_t, hess_threshold):
+def _nnls_numba_legacy(A, b):
+    """
+    Upstream eazy-py version of `_nnls_numba`, with absolute tolerances
+    (used with ``AUDIT_FIXES`` off, see `eazy.fixes`).
+
+    Solves argmin_x || Ax - b ||_2 for x >= 0.
+    """
+    m, n = A.shape
+    x = np.zeros(n, dtype=np.float64)
+    w = np.dot(A.T, (b - np.dot(A, x)))
+
+    # Active and passive sets
+    P = np.zeros(n, dtype=np.bool_)
+    Z = np.ones(n, dtype=np.bool_)
+
+    max_iter = 3 * n
+    for _ in range(max_iter):
+        if np.all(w[Z] <= EPSILON):
+            break
+
+        j = np.argmax(w[Z])
+        j_idx = np.where(Z)[0][j]
+
+        P[j_idx] = True
+        Z[j_idx] = False
+
+        # Inner loop is bounded to protect against cycling
+        for _inner in range(max_iter):
+            Ap = A[:, P]
+            s, _, _, _ = np.linalg.lstsq(Ap, b)
+
+            s_full = np.zeros(n, dtype=np.float64)
+            s_full[P] = s
+
+            if np.all(s > -EPSILON):
+                x = s_full
+                w = np.dot(A.T, (b - np.dot(A, x)))
+                break
+
+            alpha = np.inf
+            active_indices = np.where(P)[0]
+            for i in range(len(s)):
+                if s[i] < 0:
+                    p_idx = active_indices[i]
+                    val = x[p_idx] / (x[p_idx] - s[i])
+                    if val < alpha:
+                        alpha = val
+
+            x += alpha * (s_full - x)
+
+            # Move elements from P to Z where x is zero
+            P[(P) & (np.abs(x) < EPSILON)] = False
+            Z = ~P
+
+    rnorm = np.linalg.norm(np.dot(A, x) - b)
+    return x, rnorm
+
+
+@numba.njit(cache=True, fastmath=FASTMATH_SAFE)
+def _template_lsq_core(fnu_i, efnu_i, Ain, TEFz, zp, renorm_t, hess_threshold,
+                       fixes=True):
     """
     Core of `photoz.template_lsq` (fitter='nnls') in float64.
+
+    ``fixes`` selects the scale-invariant `_nnls_numba` (audit C7) or the
+    upstream `_nnls_numba_legacy` solver (see `eazy.fixes`).
 
     Returns
     -------
@@ -257,7 +320,10 @@ def _template_lsq_core(fnu_i, efnu_i, Ain, TEFz, zp, renorm_t, hess_threshold):
 
     coeffs_scaled = np.zeros(NTEMP, dtype=np.float64)
     try:
-        coeffs_x, _ = _nnls_numba(Ax_fit, b)
+        if fixes:
+            coeffs_x, _ = _nnls_numba(Ax_fit, b)
+        else:
+            coeffs_x, _ = _nnls_numba_legacy(Ax_fit, b)
         for col in range(n_temp_fit):
             coeffs_scaled[fit_indices[col]] = coeffs_x[col]
     except Exception:
@@ -277,14 +343,16 @@ def _template_lsq_core(fnu_i, efnu_i, Ain, TEFz, zp, renorm_t, hess_threshold):
 
 
 @numba.njit(cache=True, fastmath=FASTMATH_SAFE)
-def template_lsq_numba(fnu_i, efnu_i, Ain, TEFz, zp, renorm_t, hess_threshold):
+def template_lsq_numba(fnu_i, efnu_i, Ain, TEFz, zp, renorm_t, hess_threshold,
+                       fixes=True):
     """
     Numba implementation of the core template least-squares fitting.
 
-    Returns (chi2, coeffs, fmodel); see `photoz.template_lsq`.
+    Returns (chi2, coeffs, fmodel); see `photoz.template_lsq`.  ``fixes``:
+    see `_template_lsq_core`.
     """
     chi2, coeffs, fmodel, Ax, ok_band, Anorm, valid = _template_lsq_core(
-        fnu_i, efnu_i, Ain, TEFz, zp, renorm_t, hess_threshold
+        fnu_i, efnu_i, Ain, TEFz, zp, renorm_t, hess_threshold, fixes
     )
     return chi2, coeffs, fmodel
 
@@ -312,7 +380,7 @@ def _safe_invert_numba(mat):
 
 @numba.njit(cache=True, fastmath=FASTMATH_SAFE)
 def template_lsq_numba_covar(fnu_i, efnu_i, Ain, TEFz, zp, renorm_t,
-                             hess_threshold):
+                             hess_threshold, fixes=True):
     """
     Like `template_lsq_numba`, but also returns the covariance matrix of
     the coefficients of the templates active in the fit (``coeffs > 0``).
@@ -325,7 +393,7 @@ def template_lsq_numba_covar(fnu_i, efnu_i, Ain, TEFz, zp, renorm_t,
     """
     NTEMP = Ain.shape[0]
     chi2, coeffs, fmodel, Ax, ok_band, Anorm, valid = _template_lsq_core(
-        fnu_i, efnu_i, Ain, TEFz, zp, renorm_t, hess_threshold
+        fnu_i, efnu_i, Ain, TEFz, zp, renorm_t, hess_threshold, fixes
     )
 
     covar = np.full((NTEMP, NTEMP), np.nan, dtype=np.float64)
@@ -355,7 +423,7 @@ def template_lsq_numba_covar(fnu_i, efnu_i, Ain, TEFz, zp, renorm_t,
 
 @numba.njit(parallel=True, cache=True)
 def fit_by_redshift_numba(A, fnu_corr, efnu_corr, TEFz, zp, renorm_t,
-                          hess_threshold, n_min_colors):
+                          hess_threshold, n_min_colors, fixes=True):
     """
     Fits all objects at a single redshift in parallel using Numba.
 
@@ -379,7 +447,7 @@ def fit_by_redshift_numba(A, fnu_corr, efnu_corr, TEFz, zp, renorm_t,
 
         chi2_obj, coeffs_obj, _ = template_lsq_numba(
             fnu_corr[iobj, :], efnu_corr[iobj, :], A, TEFz, zp,
-            renorm_t, hess_threshold
+            renorm_t, hess_threshold, fixes
         )
         chi2[iobj] = chi2_obj
         coeffs[iobj, :] = coeffs_obj
@@ -388,18 +456,20 @@ def fit_by_redshift_numba(A, fnu_corr, efnu_corr, TEFz, zp, renorm_t,
 
 
 def fit_by_redshift_dispatcher(fitter_name, A, fnu_corr, efnu_corr, TEFz, zp,
-                               renorm_t, hess_threshold, n_min_colors=2):
+                               renorm_t, hess_threshold, n_min_colors=2,
+                               fixes=True):
     """
     Selects the fitting function based on the provided name.
     This allows for easy extension to other numba-based fitters.
 
     ``n_min_colors`` is the minimum number of valid bands for an object to
-    be fit (``N_MIN_COLORS`` parameter).
+    be fit (``N_MIN_COLORS`` parameter).  ``fixes`` selects the NNLS solver
+    (see `_template_lsq_core` and `eazy.fixes`).
     """
     if fitter_name.lower() == 'numba_nnls':
         return fit_by_redshift_numba(
             A, fnu_corr, efnu_corr, TEFz, zp, renorm_t, hess_threshold,
-            int(n_min_colors)
+            int(n_min_colors), bool(fixes)
         )
     else:
         raise ValueError(
@@ -457,7 +527,7 @@ def _gather_active_covar(covar, active_indices):
 
 @numba.njit(cache=True, fastmath=FASTMATH_SAFE)
 def _single_object_fit_at_zbest_numba(fnu_i, efnu_i, A, TEFz, zp, ndraws,
-                                      renorm_t, hess_threshold):
+                                      renorm_t, hess_threshold, fixes=True):
     """
     Numba kernel to fit a single object, generate multivariate coefficient
     draws from the fit covariance, and propagate them to the model fluxes.
@@ -470,11 +540,15 @@ def _single_object_fit_at_zbest_numba(fnu_i, efnu_i, A, TEFz, zp, ndraws,
 
     The draws use numba's global random state; seed it per object
     (`seed_numba_rng`) for reproducible draws.
+
+    With ``fixes=False`` (upstream behaviour, see `eazy.fixes`) the legacy
+    NNLS solver is used and ``efmodel`` stays zero when the draws can't be
+    generated.
     """
     ndraws_int = int(ndraws)
     NTEMP, NFILT = A.shape
     chi2, coeffs, fmodel, covar = template_lsq_numba_covar(
-        fnu_i, efnu_i, A, TEFz, zp, renorm_t, hess_threshold
+        fnu_i, efnu_i, A, TEFz, zp, renorm_t, hess_threshold, fixes
     )
 
     efmodel = np.zeros(NFILT, dtype=np.float64)
@@ -483,7 +557,7 @@ def _single_object_fit_at_zbest_numba(fnu_i, efnu_i, A, TEFz, zp, ndraws,
     if ndraws_int <= 0:
         return chi2, coeffs, fmodel, efmodel, coeffs_draws
 
-    if not np.isfinite(chi2):
+    if fixes and (not np.isfinite(chi2)):
         # Invalid fit (photoz.template_lsq returns draws=None)
         efmodel[:] = -1.0
         return chi2, coeffs, fmodel, efmodel, coeffs_draws
@@ -495,6 +569,9 @@ def _single_object_fit_at_zbest_numba(fnu_i, efnu_i, A, TEFz, zp, ndraws,
 
     covar_active, covar_ok = _gather_active_covar(covar, active_indices)
     if not covar_ok:
+        if not fixes:
+            return chi2, coeffs, fmodel, efmodel, coeffs_draws
+
         # Singular covariance: python draws are NaN for active templates
         efmodel[:] = -1.0
         for i in range(n_active):
@@ -523,7 +600,8 @@ def _single_object_fit_at_zbest_numba(fnu_i, efnu_i, A, TEFz, zp, ndraws,
 def _single_object_rest_fluxes_refit(fnu_i, efnu_i, z, A, zp, rf_tempfilt_iz,
                                      rf_lc, pivot, pad_width, max_err,
                                      renorm_t, hess_threshold,
-                                     percentile_sigma_multipliers):
+                                     percentile_sigma_multipliers,
+                                     fixes=True):
     """
     Numba kernel to perform re-fitting for all rest-frame filters for a
     single object.
@@ -557,7 +635,7 @@ def _single_object_rest_fluxes_refit(fnu_i, efnu_i, z, A, zp, rf_tempfilt_iz,
 
         # Coefficients and covariance from the re-weighted fit
         _, coeffs, _, covar = template_lsq_numba_covar(
-            fnu_i, efnu_i, A, TEFz, zp, renorm_t, hess_threshold
+            fnu_i, efnu_i, A, TEFz, zp, renorm_t, hess_threshold, fixes
         )
 
         rf_templates_i = rf_tempfilt_iz[:, i].astype(np.float64)

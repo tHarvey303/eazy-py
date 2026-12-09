@@ -14,6 +14,7 @@ class Asada24(object):
         sigmoid_params=(3.5918, 1.8414, 18.001),
         scale_tau=1.0,
         add_cgm=True,
+        audit_fixes=None,
         **kwargs,
     ):
         r"""
@@ -71,11 +72,19 @@ class Asada24(object):
             plt.legend()
 
             plt.xlim(5000,17000)
+
+        audit_fixes : None, bool
+            Use the exact speed of light in the CGM optical depth (audit B8).
+            If None, use `eazy.fixes.AUDIT_FIXES` at initialization.  Upstream
+            used ``c = 3e18`` A/s.
         """
+        from . import fixes
+        
         self._load_data()
         self.sigmoid_params = sigmoid_params
         self.scale_tau = scale_tau
         self.add_cgm = add_cgm
+        self.audit_fixes = fixes.enabled(audit_fixes)
 
     def __repr__(self):
         attrs = ["sigmoid_params", "add_cgm", "scale_tau"]
@@ -116,8 +125,12 @@ class Asada24(object):
         """
 
         lam_rest = lam / (1 + z)
-        # Exact c in A/s, consistent with nu_lya in sigma_a (c / 1215.67 A)
-        nu_rest = 2.99792458e18 / lam_rest
+        if getattr(self, 'audit_fixes', True):
+            # Exact c in A/s, consistent with nu_lya in sigma_a 
+            # (c / 1215.67 A)
+            nu_rest = 2.99792458e18 / lam_rest
+        else:
+            nu_rest = 3e18 / lam_rest
 
         tau = np.zeros(len(lam))
 

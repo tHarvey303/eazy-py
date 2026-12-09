@@ -108,7 +108,7 @@ class FilterDefinition:
         self.Aflux = 10**(-0.4*self.Alambda)
 
 
-    def extinction_correction(self, EBV, Rv=3.1, mag=True, source_lam=None, source_flux=None):
+    def extinction_correction(self, EBV, Rv=3.1, mag=True, source_lam=None, source_flux=None, audit_fixes=None):
         """
         Get the MW extinction correction within the filter.  
         
@@ -120,7 +120,12 @@ class FilterDefinition:
         `eazy.photoz.TemplateGrid`.  Note that the default F99 law 
         (`eazy.utils.GalacticExtinction`) itself returns zero beyond its 
         validity range (~3.3 microns), so e.g. IRAC ch2 gets no correction.
+        
+        Without `audit_fixes` (None: `eazy.fixes.AUDIT_FIXES`), the 
+        correction is zero for the whole filter if any of its wavelengths 
+        is outside that range, as in upstream eazy-py (audit A11d).
         """
+        from . import fixes
         import astropy.units as u
         try:
             import grizli.utils_c
@@ -137,12 +142,19 @@ class FilterDefinition:
         else:
             src = interp(self.wave, source_lam, source_flux, left=0, right=0)
         
-        # Clip per wavelength rather than for the whole filter
-        Alambda = np.zeros(self.wave.shape, dtype=float)
-        red = (self.wave > 910.) & (self.wave < 6.e4)
-        if red.sum() > 0:
-            f99 = utils.GalacticExtinction(EBV=EBV, Rv=Rv)
-            Alambda[red] = f99(self.wave[red])
+        if not fixes.enabled(audit_fixes):
+            if (self.wave.min() < 910) | (self.wave.max() > 6.e4):
+                Alambda = 0.
+            else:
+                f99 = utils.GalacticExtinction(EBV=EBV, Rv=Rv)
+                Alambda = f99(self.wave)
+        else:
+            # Clip per wavelength rather than for the whole filter
+            Alambda = np.zeros(self.wave.shape, dtype=float)
+            red = (self.wave > 910.) & (self.wave < 6.e4)
+            if red.sum() > 0:
+                f99 = utils.GalacticExtinction(EBV=EBV, Rv=Rv)
+                Alambda[red] = f99(self.wave[red])
         
         src_red = trapz(self.throughput*src*10**(-0.4*Alambda)/self.wave, 
                            self.wave)               
@@ -166,7 +178,11 @@ class FilterDefinition:
         filters (``photon_counter=False``) the stored ``throughput`` already
         includes the :math:`1/\\lambda` conversion, so the same expression 
         gives the energy-weighted value.
+        
+        Without `eazy.fixes.AUDIT_FIXES`, the upstream energy-weighted
+        integrals :math:`f_\\lambda\\, T\\, d\\lambda` are used (audit B9).
         """
+        from . import fixes
         from astropy.constants import c
         import astropy.units as u
         try:
@@ -190,9 +206,14 @@ class FilterDefinition:
         # AB = 0, same units
         absp = 3631*1e-23*c.to(u.m/u.s).value*1.e10/full_x**2
         
-        # Integrate over the bandpass, photon-counting: flam lam dlam
-        num = trapz(vega_full*thru_full*full_x, full_x)
-        den = trapz(absp*thru_full*full_x, full_x)
+        if fixes.enabled():
+            # Integrate over the bandpass, photon-counting: flam lam dlam
+            num = trapz(vega_full*thru_full*full_x, full_x)
+            den = trapz(absp*thru_full*full_x, full_x)
+        else:
+            # Integrate over the bandpass, flam dlam
+            num = trapz(vega_full*thru_full, full_x)
+            den = trapz(absp*thru_full, full_x)
         
         return -2.5*np.log10(num/den)
 
@@ -359,9 +380,15 @@ class FilterFile:
         
         Raises `IndexError` for filter numbers outside ``1..NFILT`` (in 
         particular 0, which would otherwise silently return the last 
-        filter).
+        filter).  Without `eazy.fixes.AUDIT_FIXES` there is no check, as in
+        upstream eazy-py (audit A11e).
         """
         import operator
+        from . import fixes
+        
+        if not fixes.enabled():
+            return self.filters[i1-1]
+            
         try:
             ix = operator.index(i1)
         except TypeError:

@@ -22,6 +22,17 @@ numba = pytest.importorskip("numba")
 from .. import photoz
 from .test_numba_consistency import _build_photoz, HAS_DATA
 
+
+@pytest.fixture(scope="module", autouse=True)
+def _audit_fixes_on():
+    """
+    These tests check the audit fixes, which are optional (`eazy.fixes`)
+    """
+    from .. import fixes
+    with fixes.audit_fixes(True):
+        yield
+
+
 pytestmark = pytest.mark.skipif(
     not HAS_DATA, reason="eazy-photoz data files not found"
 )

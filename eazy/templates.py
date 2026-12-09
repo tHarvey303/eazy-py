@@ -13,6 +13,7 @@ import astropy.units as u
 from astropy.utils.exceptions import AstropyWarning, AstropyUserWarning
 
 from . import utils
+from . import fixes as fixes_module
 
 __all__ = ["TemplateError", "Template", "Redden", "ModifiedBlackBody", 
            "read_templates_file", "load_phoenix_stars", 
@@ -403,11 +404,20 @@ def read_templates_file(templates_file=None, as_dict=False, **kwargs):
         return templates
 
 
+# Default `redfunc` of `Template`
+_DEFAULT_REDFUNC = object()
+
+# Upstream eazy-py shared one default `Redden` instance between all templates
+# (audit B11), which is reproduced without the audit fixes
+_SHARED_REDDEN = Redden()
+
+
 class Template():
     
     igm = None
+    audit_fixes = True
     
-    def __init__(self, file=None, name=None, arrays=None, sp=None, meta={}, to_angstrom=1., velocity_smooth=0, norm_filter=None, resample_wave=None, fits_column='flux', redfunc=None, redshifts=[0], verbose=True, flux_unit=(u.L_sun/u.Angstrom), **kwargs):
+    def __init__(self, file=None, name=None, arrays=None, sp=None, meta={}, to_angstrom=1., velocity_smooth=0, norm_filter=None, resample_wave=None, fits_column='flux', redfunc=_DEFAULT_REDFUNC, redshifts=[0], verbose=True, flux_unit=(u.L_sun/u.Angstrom), audit_fixes=None, **kwargs):
         """
         Template object.
 
@@ -444,9 +454,12 @@ class Template():
             Column name of the flux column if arrays read from a ``file``
 
         redfunc : `eazy.templates.Redden`, None
-            Object to apply additional reddening.  If None (default), a new
+            Object to apply additional reddening.  By default, a new
             ``Redden()`` instance (no reddening) is created for this template,
             so that templates do not share (and mutate) one default object.
+            Without `audit_fixes`, the default is one ``Redden`` instance 
+            shared by all templates and None means no reddening function, as
+            in upstream eazy-py.
 
         redshifts : array-like
             Redshift grid for redshift-dependent templates
@@ -459,7 +472,15 @@ class Template():
             ``erg / s / cm2 / Angstrom`` and luminosity densities (L-nu or 
             L-lambda) to ``L_sun / Angstrom``, using
             `astropy.units.spectral_density` on the template wavelengths.
-            Arrays without units are used as f-lambda unchanged.
+            Arrays without units are used as f-lambda unchanged.  Without
+            `audit_fixes`, the units are stored in ``flux_unit`` but the 
+            flux is not converted and the units of a FITS/ECSV ``wave`` 
+            column are ignored, as in upstream eazy-py (audit B6).
+        
+        audit_fixes : None, bool
+            Apply the audit fixes to this template (stored as the 
+            ``audit_fixes`` attribute, also passed to the IGM model).  If 
+            None, use `eazy.fixes.AUDIT_FIXES`.
 
         Attributes
         ----------
@@ -500,6 +521,7 @@ class Template():
             self.name = name
         
         self.orig_table = None
+        self.audit_fixes = fixes_module.enabled(audit_fixes)
         
         # Explicit units of the input flux array, applied after the 
         # wavelength conversion below
@@ -517,7 +539,8 @@ class Template():
             if file.split('.')[-1] in ['fits','csv','ecsv']:
                 tab = Table.read(file)
                 self.wave = tab['wave'].data.astype(float)
-                if getattr(tab['wave'], 'unit', None) is not None:
+                if ((getattr(tab['wave'], 'unit', None) is not None) & 
+                    self.audit_fixes):
                     self.wave = self.wave*tab['wave'].unit
                     
                 if fits_column not in tab.colnames:
@@ -591,7 +614,10 @@ class Template():
             self.wave *= to_angstrom
 
         # Apply explicit flux units, now that wavelengths are in Angstroms
-        if input_flux_unit is not None:
+        if (input_flux_unit is not None) & (not self.audit_fixes):
+            # Upstream: units stored but not applied
+            self.flux_unit = input_flux_unit
+        elif input_flux_unit is not None:
             self.flux, self.flux_unit = self._convert_flux_unit(self.flux,
                                                      input_flux_unit)
                 
@@ -606,7 +632,9 @@ class Template():
          
         # Reddening function.  Create a new object for each template rather
         # than sharing a default instance
-        if redfunc is None:
+        if redfunc is _DEFAULT_REDFUNC:
+            redfunc = Redden() if self.audit_fixes else _SHARED_REDDEN
+        elif (redfunc is None) & self.audit_fixes:
             redfunc = Redden()
             
         self.redfunc = redfunc
@@ -811,7 +839,8 @@ class Template():
         else:
             return Template(arrays=(self.wave, sm_flux), 
                             name=self.name, meta=self.meta, 
-                            redshifts=self.redshifts)
+                            redshifts=self.redshifts, 
+                            audit_fixes=self.audit_fixes)
 
 
     def to_observed_frame(self, z=0, scalar=1., extra_sigma=0, lsf_func=None, to_air=False, wavelengths=None, smoothspec_kwargs={'fftsmooth':False}, include_igm=True, clip_wavelengths=[4500,9400], as_template=True):
@@ -956,6 +985,7 @@ class Template():
                         name=newname,
                         resample_wave=wavelengths, 
                         redshifts=[z],
+                        audit_fixes=self.audit_fixes,
                         )
         
         return tobs
@@ -1034,7 +1064,8 @@ class Template():
             else:
                 return Template(arrays=(new_wave, new_flux), 
                                 name=self.name, meta=self.meta, 
-                                redshifts=self.redshifts)
+                                redshifts=self.redshifts,
+                                audit_fixes=self.audit_fixes)
 
 
     def zindex(self, z=0., redshift_type='nearest'):
@@ -1183,6 +1214,10 @@ class Template():
         
         if 'igm_model' in kwargs:
             igm_kwargs['igm_model'] = kwargs['igm_model']
+        
+        if not self.audit_fixes:
+            # Upstream ignored the IGM settings here (audit B1)
+            igm_kwargs = {}
             
         if include_igm:
             igmz = self.igm_absorption(z, **igm_kwargs)
@@ -1191,7 +1226,7 @@ class Template():
         
         return Template(
             arrays=(self.wave*(1+z), self.flux_flam(z=z)*scalar/(1+z)*igmz), 
-            name=f'{self.name} z={z}'
+            name=f'{self.name} z={z}', audit_fixes=self.audit_fixes
         )
 
     def integrate_filter(self, filt, flam=False, scale=1., z=0, include_igm=False, redshift_type='nearest', iz=None, **kwargs):
@@ -1300,6 +1335,9 @@ class Template():
             from eazy import igm as igm_module
         
         if igm_model == 'Asada24':
+            if 'audit_fixes' not in kwargs:
+                kwargs['audit_fixes'] = getattr(self, 'audit_fixes', None)
+                
             igm = igm_module.Asada24(**kwargs)
         else:
             igm = igm_module.Inoue14(**kwargs)
@@ -1363,6 +1401,27 @@ class Template():
             Linear IGM absorption as a function of wavelength
         
         """
+        if not self.audit_fixes:
+            # Upstream: IGM keywords replace (and are stored in) the model, 
+            # with defaults for the settings not given (audit B1)
+            args = ["igm_model", "sigmoid_params", "scale_tau", "add_cgm"]
+            initialize_igm_object = self.igm is None
+            for k in args:
+                if k in kwargs:
+                    initialize_igm_object = True
+                    break
+        
+            if initialize_igm_object:
+                igm = self.initialize_igm_model(**kwargs)
+            else:
+                igm = self.igm
+            
+            igmz = self.wave*0. + 1
+            lyman = self.wave < igm.max_fuv_wave
+            igmz[lyman] = igm.full_IGM(z, (self.wave*(1+z))[lyman])
+
+            return igmz
+            
         if self.igm is None:
             # Default model, stored
             self.initialize_igm_model(set=True)

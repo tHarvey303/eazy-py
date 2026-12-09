@@ -16,6 +16,17 @@ from .. import photoz
 from .. import param
 from .. import templates as templates_module
 
+
+@pytest.fixture(scope="module", autouse=True)
+def _audit_fixes_on():
+    """
+    These tests check the audit fixes, which are optional (`eazy.fixes`)
+    """
+    from .. import fixes
+    with fixes.audit_fixes(True):
+        yield
+
+
 # Euclid VIS/Y/J/H + IRAC ch1/ch2
 FNUMS = [410, 411, 412, 413, 18, 19]
 

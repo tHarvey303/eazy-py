@@ -29,6 +29,7 @@ from astropy.utils.exceptions import AstropyWarning, AstropyUserWarning
 from . import utils
 from . import filters as filters_code
 from . import param 
+from . import fixes as fixes_module
 
 from . import igm as igm_module
 from . import templates as templates_module 
@@ -268,21 +269,63 @@ class PhotoZ(object):
         self.param = param.read_param_file(param_file, verbose=True)
         self.translate = param.TranslateFile(translate_file)
         
-        # Parameter lookups are upper case, so store the keys that way
-        upper_keys = {}
+        # AUDIT_FIXES can be given in any case
+        audit_fixes = fixes_module.from_param(self.param)
         for key in params:
-            ukey = key.upper()
-            if ukey in upper_keys:
-                msg = (f'params keys {upper_keys[ukey]!r} and {key!r} both '
-                       f'set {ukey}; using {key!r} = {params[key]!r}')
-                warnings.warn(msg, AstropyUserWarning)
+            if key.upper() == 'AUDIT_FIXES':
+                audit_fixes = fixes_module.enabled(params[key])
+        
+        if audit_fixes:
+            # Parameter lookups are upper case, so store the keys that way
+            # (audit A8a)
+            upper_keys = {}
+            for key in params:
+                ukey = key.upper()
+                if ukey in upper_keys:
+                    msg = (f'params keys {upper_keys[ukey]!r} and {key!r} '
+                           f'both set {ukey}; using {key!r} = '
+                           f'{params[key]!r}')
+                    warnings.warn(msg, AstropyUserWarning)
 
-            upper_keys[ukey] = key
-            self.param[key] = params[key]
+                upper_keys[ukey] = key
+                self.param[key] = params[key]
+        else:
+            for key in params:
+                self.param.params[key] = params[key]
+        
+        self.param.params['AUDIT_FIXES'] = 'y' if audit_fixes else 'n'
         
         self.param.verify_params()
         self._warn_unused_params()
-
+        
+        # Objects created during initialization (templates, IGM models, 
+        # filters, template grid) use the same setting
+        with fixes_module.audit_fixes(audit_fixes):
+            self._initialize(zeropoint_file=zeropoint_file, 
+                             load_prior=load_prior, 
+                             load_products=load_products, n_proc=n_proc,
+                             cosmology=cosmology, 
+                             compute_tef_lnp=compute_tef_lnp, 
+                             tempfilt=tempfilt, tempfilt_data=tempfilt_data,
+                             random_draws=random_draws, **kwargs)
+    
+    
+    @property
+    def audit_fixes(self):
+        """
+        Apply the audit bug fixes (True) or reproduce upstream eazy-py 
+        (False), from the ``AUDIT_FIXES`` parameter or the module default
+        `eazy.fixes.AUDIT_FIXES`.  See `eazy.fixes`.
+        """
+        return fixes_module.from_param(self.param)
+    
+    
+    def _initialize(self, zeropoint_file=None, load_prior=True, load_products=False, n_proc=0, cosmology=None, compute_tef_lnp=True, tempfilt=None, tempfilt_data=None, random_draws=100, **kwargs):
+        """
+        Initialization after the parameters have been read
+        """
+        from astropy.cosmology import LambdaCDM
+        
         ### Read templates
         self.templates = templates_module.read_templates_file(
             templates_file=self.param['TEMPLATES_FILE'], 
@@ -319,8 +362,8 @@ class PhotoZ(object):
         self.idx = np.arange(self.NOBJ, dtype=int)
         self.zp = np.ones(self.NFILT)
         
-        # Read the zeropoints before the prior, which uses fnu*zp
-        if zeropoint_file is not None:
+        # Read the zeropoints before the prior, which uses fnu*zp (audit A10)
+        if (zeropoint_file is not None) & self.audit_fixes:
             self.read_zeropoint(zeropoint_file)
         
         ### Read prior file
@@ -333,6 +376,12 @@ class PhotoZ(object):
         self.chi2_fit = np.zeros_like(self.lnp)
         
         self.lnp_beta = self.lnp*0.
+        
+        if not self.audit_fixes:
+            if zeropoint_file is not None:
+                self.read_zeropoint(zeropoint_file)
+            else:
+                self.zp = self.f_numbers*0+1.
         
         self.lnpmax = np.zeros(self.NOBJ, dtype=self.ARRAY_DTYPE)
         self.zml = None
@@ -358,13 +407,14 @@ class PhotoZ(object):
             self.tempfilt = TemplateGrid(self.zgrid, self.templates, 
                                         RES=self.param['FILTERS_RES'], 
                                         f_numbers=self.f_numbers, 
-                                        add_igm=apply_igm_from_param(self.param),
+                                        add_igm=self.tempfilt_add_igm,
                                         redshift_type=self.template_redshift_type,
                                     galactic_ebv=self.MW_EBV,
                                     Eb=self.param['SCALE_2175_BUMP'], 
                                     n_proc=n_proc, cosmology=self.cosmology, 
                                     array_dtype=self.ARRAY_DTYPE, 
-                                    tempfilt_data=tempfilt_data)
+                                    tempfilt_data=tempfilt_data,
+                                    audit_fixes=self.audit_fixes)
             t1 = time.time()
             print('Process templates: {0:.3f} s'.format(t1-t0))
         else:
@@ -765,6 +815,24 @@ class PhotoZ(object):
                     # Has character at the end
                     f_number = int(fcol[1:-1])
                     
+                if not self.audit_fixes:
+                    # Upstream: last E<n> translation, no check for 
+                    # columns already collected above (audit A5, B13)
+                    for ke in self.translate.trans:
+                        if self.translate.trans[ke] == fcol.replace('F','E'):
+                            break
+                                 
+                    if (k in self.cat.colnames) & (ke in self.cat.colnames):
+                        self.filters.append(self.RES[f_number])
+                        self.flux_columns.append(k)
+                        self.err_columns.append(ke)
+                        self.f_numbers.append(f_number)
+                        msg = '{0} {1} ({2:3d}): {3}'
+                        print(msg.format(k, ke, f_number, 
+                                         self.filters[-1].name.split()[0]))
+                    
+                    continue
+                    
                 if k not in self.cat.colnames:
                     continue
 
@@ -827,7 +895,8 @@ class PhotoZ(object):
         self.efmodel = self.fnu*0.
         
         # MW extinction correction: dered = fnu/self.ext_corr
-        ext_mag = [f.extinction_correction(self.MW_EBV) 
+        ext_mag = [f.extinction_correction(self.MW_EBV, 
+                                           audit_fixes=self.audit_fixes) 
                    for f in self.filters]
         self.ext_corr = 10**(0.4*np.array(ext_mag))
 
@@ -859,29 +928,47 @@ class PhotoZ(object):
                            'photometry in linear flux density units!',
                             AstropyUserWarning)
             
-            # Negative, >= 90 (e.g., 99 for non-detections) or non-finite 
-            # magnitudes or uncertainties are missing data
-            with np.errstate(invalid='ignore'):
+            if not self.audit_fixes:
+                # Upstream: only negative values are kept as is 
+                # (audit A11a)
                 neg_values = (self.fnu < 0) | (efnu < 0)
-                neg_values |= (self.fnu >= 90) | (efnu >= 90)
-                
-            neg_values |= ~np.isfinite(self.fnu) | ~np.isfinite(efnu)
             
-            with warnings.catch_warnings():
-                warnings.simplefilter('ignore', AstropyWarning)
+                with warnings.catch_warnings():
+                    warnings.simplefilter('ignore', AstropyWarning)
                 
-                with np.errstate(invalid='ignore', over='ignore'):
                     fluxes = 10**(-0.4*(self.fnu - self.param['PRIOR_ABZP']))
                     unc = np.log(10)/2.5 * efnu * fluxes
                 
-            fluxes[neg_values] = self.param['NOT_OBS_THRESHOLD'] - 9
-            unc[neg_values] = self.param['NOT_OBS_THRESHOLD'] - 9
+                fluxes[neg_values] = self.fnu[neg_values]
+                unc[neg_values] = efnu[neg_values]
+            
+            else:
+                # Negative, >= 90 (e.g., 99 for non-detections) or 
+                # non-finite magnitudes or uncertainties are missing data
+                with np.errstate(invalid='ignore'):
+                    neg_values = (self.fnu < 0) | (efnu < 0)
+                    neg_values |= (self.fnu >= 90) | (efnu >= 90)
+                
+                neg_values |= ~np.isfinite(self.fnu) | ~np.isfinite(efnu)
+            
+                with warnings.catch_warnings():
+                    warnings.simplefilter('ignore', AstropyWarning)
+                
+                    with np.errstate(invalid='ignore', over='ignore'):
+                        fluxes = 10**(-0.4*(self.fnu - 
+                                            self.param['PRIOR_ABZP']))
+                        unc = np.log(10)/2.5 * efnu * fluxes
+                
+                fluxes[neg_values] = self.param['NOT_OBS_THRESHOLD'] - 9
+                unc[neg_values] = self.param['NOT_OBS_THRESHOLD'] - 9
             
             self.fnu = fluxes
             efnu = unc
         
-        self.fnu[masked] = self.param['NOT_OBS_THRESHOLD'] - 9
-        efnu[masked] = self.param['NOT_OBS_THRESHOLD'] - 9
+        # Masked entries are missing data (audit A11c)
+        if self.audit_fixes:
+            self.fnu[masked] = self.param['NOT_OBS_THRESHOLD'] - 9
+            efnu[masked] = self.param['NOT_OBS_THRESHOLD'] - 9
             
         self.efnu_orig = efnu*1.
         
@@ -932,8 +1019,8 @@ class PhotoZ(object):
                 warnings.warn(f'Filter {fnum} in {zeropoint_file} not ' + 
                                'in the filter list', AstropyUserWarning)
         
-        # The prior magnitude depends on zp
-        if hasattr(self, 'prior_mags'):
+        # The prior magnitude depends on zp (audit A10)
+        if hasattr(self, 'prior_mags') & self.audit_fixes:
             self.set_prior(verbose=False)
 
     
@@ -1093,21 +1180,22 @@ class PhotoZ(object):
         
         # Keep missing data masked: the square would make negative 
         # placeholder uncertainties positive.  Catalog uncertainties <= 0
-        # or not finite mean missing data (`set_ok_data`).
-        with np.errstate(invalid='ignore'):
-            missing = ~(self.efnu_orig > 0)
+        # or not finite mean missing data (`set_ok_data`).  (audit A9)
+        if self.audit_fixes:
+            with np.errstate(invalid='ignore'):
+                missing = ~(self.efnu_orig > 0)
             
-        if hasattr(self, 'ok_data'):
-            missing |= ~self.ok_data
+            if hasattr(self, 'ok_data'):
+                missing |= ~self.ok_data
             
-        efnu[missing] = self.param['NOT_OBS_THRESHOLD'] - 9
+            efnu[missing] = self.param['NOT_OBS_THRESHOLD'] - 9
             
         if self.param['VERBOSITY'] > 0:
             print(f"Set sys_err = {self.param['SYS_ERR']:.02f} (positive={positive})")
             
         if in_place:
             self.efnu = efnu.astype(self.ARRAY_DTYPE)
-            if update_tef_lnp & hasattr(self, 'tef_lnp'):
+            if update_tef_lnp & hasattr(self, 'tef_lnp') & self.audit_fixes:
                 self.compute_tef_lnp(in_place=True)
         else:
             return efnu.astype(self.ARRAY_DTYPE)
@@ -1153,9 +1241,48 @@ class PhotoZ(object):
         `~eazy.templates.Template.zindex`), from the ``TEMPLATE_REDSHIFT_TYPE``
         parameter if set, otherwise the module default 
         `eazy.photoz.TEMPLATE_REDSHIFT_TYPE`.  Used to build `tempfilt`.
+        
+        Without `audit_fixes` the parameter is ignored and the module 
+        default is used, as in upstream eazy-py.
         """
         rtype = self.param.params.get('TEMPLATE_REDSHIFT_TYPE', None)
+        if not self.audit_fixes:
+            if ((rtype is not None) and
+                (str(rtype).strip().lower() != TEMPLATE_REDSHIFT_TYPE)):
+                msg = (f'TEMPLATE_REDSHIFT_TYPE = {rtype} is ignored without '
+                       'AUDIT_FIXES; using eazy.photoz.TEMPLATE_REDSHIFT_TYPE'
+                       f' = {TEMPLATE_REDSHIFT_TYPE}')
+                warnings.warn(msg, AstropyUserWarning)
+            
+            rtype = None
+            
         return check_template_redshift_type(rtype)
+
+
+    @property
+    def _sps_redshift_types(self):
+        """
+        (interpolation check, ``zindex`` rule) for the parameters of 
+        redshift-dependent templates.  Upstream used the module default 
+        and 'nearest' slices (audit B1).
+        """
+        if self.audit_fixes:
+            return (self.tempfilt_redshift_type, self.tempfilt_redshift_type)
+        else:
+            return (TEMPLATE_REDSHIFT_TYPE, 'nearest')
+
+
+    @property
+    def tempfilt_add_igm(self):
+        """
+        ``add_igm`` argument of `~eazy.photoz.TemplateGrid`: from the 
+        ``APPLY_IGM`` parameter with `audit_fixes` (audit B3), otherwise 
+        ``IGM_SCALE_TAU`` as in upstream eazy-py.
+        """
+        if self.audit_fixes:
+            return apply_igm_from_param(self.param)
+        else:
+            return self.param['IGM_SCALE_TAU']
 
 
     @property
@@ -1297,7 +1424,9 @@ class PhotoZ(object):
         else:
             fit_coeffs = self.fit_coeffs
         
-        if np.all([t.NZ == 1 for t in self.templates]):
+        if ((not self.audit_fixes) | 
+            np.all([t.NZ == 1 for t in self.templates])):
+            # Upstream always used the default template slice (audit B10)
             y1 = [t.integrate_filter(f1, flam=True) for t in self.templates]
             y2 = [t.integrate_filter(f2, flam=True) for t in self.templates]
             beta_y = np.array([y1, y2]).T
@@ -1324,6 +1453,15 @@ class PhotoZ(object):
         # Width of beta distribution, logistic
         #k = -5
         wi = {'k':-5, 'z_split':4, 'sigma0':20, 'sigma1':0.5, 'center':-1.5}
+        if not self.audit_fixes:
+            # Upstream: the defaults of a partial `width_params` dict 
+            # differed from the documented defaults (audit A11e)
+            if width_params is None:
+                width_params = {**wi}
+            
+            wi = {'k':-5, 'z_split':4, 'sigma0':100, 'sigma1':1, 
+                  'center':-1.5}
+                  
         if width_params is not None:
             for k in width_params:
                 wi[k] = width_params[k]
@@ -1524,8 +1662,9 @@ class PhotoZ(object):
             ix = self.f_numbers == int(self.param['PRIOR_FILTER'])
         
         # Reset in case this is called again
-        self.full_logprior = np.zeros((self.NOBJ, self.NZ), 
-                                      dtype=self.ARRAY_DTYPE)
+        if self.audit_fixes:
+            self.full_logprior = np.zeros((self.NOBJ, self.NZ), 
+                                          dtype=self.ARRAY_DTYPE)
         
         if ix.sum() == 0:
             msg = 'PRIOR_FILTER ({0}) not found in the catalog!'
@@ -1534,6 +1673,19 @@ class PhotoZ(object):
             
             self.prior_mag_cat = np.zeros(self.NOBJ, dtype=self.ARRAY_DTYPE)-1
             
+        elif not self.audit_fixes:
+            # Upstream: magnitude from the catalog fnu without zp or 
+            # ext_redden (audit A10, A11b)
+            self.prior_mag_cat = self.param['PRIOR_ABZP'] 
+            self.prior_mag_cat += -2.5*np.log10(np.squeeze(self.fnu[:,ix]))
+            self.prior_mag_cat[~np.isfinite(self.prior_mag_cat)] = -1
+            
+            for i in range(self.NOBJ):
+                if self.prior_mag_cat[i] > 0:
+                    pz = self._get_prior_mag(self.prior_mag_cat[i], 
+                                         self.prior_mags, self.prior_data)
+                    self.full_logprior[i,:] = np.log(pz)
+                    
         else:
             # Same fluxes as in the fit.  First column if PRIOR_FILTER 
             # appears more than once; scalar ix keeps 1D shape for NOBJ=1
@@ -1873,7 +2025,7 @@ class PhotoZ(object):
                 # Call the JIT-compiled function
                 chi2_z, coeffs_z = fit_by_redshift_dispatcher(
                     'numba_nnls', A, fnu_corr, efnu_corr, TEFz, self.zp, renorm_t, hess_threshold,
-                    n_min_colors=self.n_min_colors
+                    n_min_colors=self.n_min_colors, fixes=self.audit_fixes
                 )
                 
                 self.chi2_fit[idx_fit, iz] = chi2_z
@@ -1944,8 +2096,9 @@ class PhotoZ(object):
             if verbose:
                 print('Compute best fits')
             
+            # Upstream used the default use_numba=True of fit_at_zbest
             self.fit_at_zbest(zbest=None, prior=prior, beta_prior=beta_prior,
-                              use_numba=use_numba)
+                              use_numba=(use_numba | (not self.audit_fixes)))
         else:
             self.compute_lnp(prior=prior, beta_prior=beta_prior)
             
@@ -2052,9 +2205,12 @@ class PhotoZ(object):
                                                 beta_prior=beta_prior,
                                         clip_wavelength=clip_wavelength)
         
-        has_zinfo = self.has_zinfo
-        self.zml[~has_zinfo] = -1
-        self.zml_edge[~has_zinfo] = 0
+        if self.audit_fixes:
+            has_zinfo = self.has_zinfo
+            self.zml[~has_zinfo] = -1
+            self.zml_edge[~has_zinfo] = 0
+        else:
+            self.zml[~has_chi2] = -1
         
         self.ZML_WITH_PRIOR = prior
         self.ZML_WITH_BETA_PRIOR = beta_prior
@@ -2108,8 +2264,11 @@ class PhotoZ(object):
                 recompute_zml |= beta_prior is not self.ZML_WITH_BETA_PRIOR
                 
             if recompute_zml:
-                self.evaluate_zml(prior=prior, beta_prior=beta_prior,
-                                  clip_wavelength=clip_wavelength)
+                if self.audit_fixes:
+                    self.evaluate_zml(prior=prior, beta_prior=beta_prior,
+                                      clip_wavelength=clip_wavelength)
+                else:
+                    self.evaluate_zml(prior=prior, beta_prior=beta_prior)
 
             self.ZPHOT_USER = False
             self.zbest = self.zml
@@ -2117,8 +2276,14 @@ class PhotoZ(object):
             self.zbest = zbest
             self.ZPHOT_USER = True
             
+        if self.audit_fixes:
+            # Resolved z_spec column (audit A11e)
+            zspec_col = self.fixed_cols.get('z_spec', None)
+        else:
+            zspec_col = 'z_spec'
+            
         if ((self.param['FIX_ZSPEC'] in utils.TRUE_VALUES) & 
-            (self.fixed_cols.get('z_spec', None) in self.cat.colnames)):
+            (zspec_col in self.cat.colnames)):
             has_zsp = self.ZSPEC > self.zgrid[0]
             self.zbest[has_zsp] = self.ZSPEC[has_zsp]
             self.ZPHOT_AT_ZSPEC = True
@@ -2131,35 +2296,56 @@ class PhotoZ(object):
         efnu_corr = self.efnu*self.ext_redden*self.zp
         efnu_corr[~self.ok_data] = self.param['NOT_OBS_THRESHOLD'] - 9.
         
-        in_grid = np.isfinite(self.zbest)
-        in_grid &= (self.zbest >= self.zgrid[0]) 
-        in_grid &= (self.zbest <= self.zgrid[-1])
+        audit_fixes = self.audit_fixes
         
-        if selection is not None:
-            if np.asarray(selection).dtype == bool:
-                in_sel = np.asarray(selection)
+        if audit_fixes:
+            # Closed interval of the grid, sentinel outputs for the 
+            # others and per-object seeds (audit C4, C5, C12e)
+            in_grid = np.isfinite(self.zbest)
+            in_grid &= (self.zbest >= self.zgrid[0]) 
+            in_grid &= (self.zbest <= self.zgrid[-1])
+        
+            if selection is not None:
+                if np.asarray(selection).dtype == bool:
+                    in_sel = np.asarray(selection)
+                else:
+                    in_sel = np.zeros(self.NOBJ, dtype=bool)
+                    in_sel[selection] = True
             else:
-                in_sel = np.zeros(self.NOBJ, dtype=bool)
-                in_sel[selection] = True
+                in_sel = np.ones(self.NOBJ, dtype=bool)
+        
+            subset = in_grid & in_sel
+            idx = self.idx[subset]
+        
+            # Sentinel outputs for objects that can't be fit at zbest
+            ix_skip = self.idx[in_sel & ~in_grid]
+            self.coeffs_best[ix_skip,:] = 0.
+            self.fmodel[ix_skip,:] = 0.
+            self.efmodel[ix_skip,:] = 0.
+            self.chi2_best[ix_skip] = -1
+            if get_err:
+                self.coeffs_draws[ix_skip,:,:] = 0.
+        
+            # Base seed for the per-object draws
+            draw_seed = self.random_seed
+            if draw_seed is None:
+                draw_seed = int(np.random.SeedSequence().entropy % 2**32)
         else:
-            in_sel = np.ones(self.NOBJ, dtype=bool)
-        
-        subset = in_grid & in_sel
-        idx = self.idx[subset]
-        
-        # Sentinel outputs for objects that can't be fit at zbest
-        ix_skip = self.idx[in_sel & ~in_grid]
-        self.coeffs_best[ix_skip,:] = 0.
-        self.fmodel[ix_skip,:] = 0.
-        self.efmodel[ix_skip,:] = 0.
-        self.chi2_best[ix_skip] = -1
-        if get_err:
-            self.coeffs_draws[ix_skip,:,:] = 0.
-        
-        # Base seed for the per-object draws
-        draw_seed = self.random_seed
-        if draw_seed is None:
-            draw_seed = int(np.random.SeedSequence().entropy % 2**32)
+            # Upstream: open interval and one global seed
+            subset = (self.zbest > self.zgrid[0]) 
+            subset &= (self.zbest < self.zgrid[-1])
+            if selection is not None:
+                subset &= selection
+            
+            idx = self.idx[subset]
+            
+            np.random.seed(self.random_seed)
+            if use_numba:
+                # numba has its own random state, separate from numpy's
+                from .numba_utils import seed_numba_rng
+                seed_numba_rng(self.random_seed)
+            
+            draw_seed = None
 
         if n_proc <= 0:
             np_check = 1
@@ -2188,7 +2374,7 @@ class PhotoZ(object):
 
             _ix, _coeffs, _fmod, _efmod, _chi2, _cdraws = worker_func(
                 *((idx,) + worker_args_serial), threads=0,
-                random_seed=draw_seed
+                random_seed=draw_seed, audit_fixes=audit_fixes
             )
             
             self.coeffs_best[_ix,:] = _coeffs
@@ -2207,7 +2393,8 @@ class PhotoZ(object):
                            fnu_corr[idx[i::skip],:], efnu_corr[idx[i::skip],:],
                            self.zbest[idx[i::skip]])
                            + worker_args_tuple),
-                    kwds={'threads': skip, 'random_seed': draw_seed}
+                    kwds={'threads': skip, 'random_seed': draw_seed,
+                          'audit_fixes': audit_fixes}
                 ) 
                 for i in range(skip)
             ]
@@ -2240,9 +2427,12 @@ class PhotoZ(object):
             
         self.set_sys_err(positive=True, in_place=True, update_tef_lnp=False)
 
-        # residual in the units of fnu, efnu, i.e. without ext_redden*zp, 
-        # which the fit applies to both
-        r = np.abs(self.fmodel/(self.ext_redden*self.zp) - self.fnu)
+        if self.audit_fixes:
+            # residual in the units of fnu, efnu, i.e. without 
+            # ext_redden*zp, which the fit applies to both (audit C12d)
+            r = np.abs(self.fmodel/(self.ext_redden*self.zp) - self.fnu)
+        else:
+            r = np.abs(self.fmodel - self.fnu*self.ext_redden*self.zp)
         
         # Update where residual larger than uncertainty
         upd = (self.efnu > 0) & (self.fnu > self.param['NOT_OBS_THRESHOLD'])
@@ -2253,7 +2443,7 @@ class PhotoZ(object):
         
         self.efnu[upd] = r[upd]/level #np.sqrt(var_new[upd])
         
-        if hasattr(self, 'tef_lnp'):
+        if hasattr(self, 'tef_lnp') & self.audit_fixes:
             self.compute_tef_lnp(in_place=True)
 
 
@@ -2526,10 +2716,16 @@ class PhotoZ(object):
         ## Full variance, as in the fit: catalog errors plus SYS_ERR and TEF
         ## terms on positive fluxes (efnu already includes SYS_ERR)
         teff_err = self.TEF(np.maximum(self.zbest[:,None], self.zgrid[1]))         
-        var = np.maximum(fnu_i, 0.)**2*(self.param.params['SYS_ERR']**2 + 
-                                         teff_err**2)
-        var += (self.efnu_orig*self.ext_redden*self.zp)**2
-        var = np.where(self.ok_data, var, 0.)
+        if self.audit_fixes:
+            # (audit A6)
+            var = np.maximum(fnu_i, 0.)**2*(self.param.params['SYS_ERR']**2 + 
+                                             teff_err**2)
+            var += (self.efnu_orig*self.ext_redden*self.zp)**2
+            var = np.where(self.ok_data, var, 0.)
+        else:
+            var = fnu_i**2*(self.param.params['SYS_ERR']**2 + teff_err**2)
+            var += (self.efnu*self.ext_redden*self.zp)**2
+            var *= self.ok_data
         inv_sig = 1/np.sqrt(var)
         del(var)
 
@@ -2781,7 +2977,13 @@ class PhotoZ(object):
         # update zeropoints in self.zp
         # Multiplicative update relative to the reference filter, only for
         # bands with measured residuals.  Other bands keep their zp.
-        if update_zeropoints:
+        if update_zeropoints & (not self.audit_fixes):
+            # Upstream update (audit A6)
+            ref_ix = self.f_numbers == ref_filter
+            self.zp /= self.zp_delta/self.zp_delta[ref_ix]
+            self.zp[self.zp_delta == 1] = 1.
+            
+        elif update_zeropoints:
             measured = np.array([(xpc == i).sum() > 0 for i in 
                                  range(self.NFILT)])
             measured &= ~np.isin(self.flux_columns, skip_filters)
@@ -2822,12 +3024,13 @@ class PhotoZ(object):
             self.tempfilt = TemplateGrid(self.zgrid, self.templates, 
                                          RES=self.RES, 
                                          f_numbers=self.f_numbers, 
-                                         add_igm=apply_igm_from_param(self.param),
+                                         add_igm=self.tempfilt_add_igm,
                                          redshift_type=self.tempfilt_redshift_type,
                                          galactic_ebv=self.MW_EBV,
                                          Eb=self.param['SCALE_2175_BUMP'], 
                                          n_proc=0, cosmology=self.cosmology, 
-                                         array_dtype=self.ARRAY_DTYPE)
+                                         array_dtype=self.ARRAY_DTYPE,
+                                         audit_fixes=self.audit_fixes)
 
         return fig
 
@@ -3672,14 +3875,15 @@ class PhotoZ(object):
         _tempfilt = TemplateGrid(self.zgrid, self.templates, 
                                    RES=self.RES, 
                                    f_numbers=np.array(f_numbers), 
-                                   add_igm=apply_igm_from_param(self.param),
+                                   add_igm=self.tempfilt_add_igm,
                                    redshift_type=self.tempfilt_redshift_type,
                                    galactic_ebv=self.MW_EBV,
                                    Eb=self.param['SCALE_2175_BUMP'], 
                                    n_proc=n_proc, verbose=verbose, 
                                    cosmology=self.cosmology,
                                    array_dtype=self.ARRAY_DTYPE, 
-                                   filters=filters)
+                                   filters=filters,
+                                   audit_fixes=self.audit_fixes)
         
         if filters is None:
             NOBS = len(f_numbers)            
@@ -3845,7 +4049,18 @@ class PhotoZ(object):
         # Template slice(s) at each zgrid redshift with the same rule as 
         # `tempfilt` (for 'nearest' / 'floor' frac=1 and lo=hi)
         rtype = self.tempfilt_redshift_type
+        audit_fixes = self.audit_fixes
+        
         for i_t, templ in enumerate(self.templates):
+            if not audit_fixes:
+                # Upstream: always 'nearest' slices (audit B1)
+                iz = np.maximum(templ.zindex(self.zgrid), 0)
+                _rf = [templ.integrate_filter(f_list, z=0, iz=i) 
+                       for i in range(templ.NZ)]
+            
+                rf_tempfilt[:, i_t, :] = np.array(_rf)[iz,:]
+                continue
+                
             lo, hi, frac = templ.zindex_weights(self.zgrid, 
                                                 redshift_type=rtype)
             _rf = np.array([templ.integrate_filter(f_list, z=0, iz=i) 
@@ -3892,16 +4107,22 @@ class PhotoZ(object):
         efnu_corr = self.efnu*self.ext_redden*self.zp
         efnu_corr[~self.ok_data] = self.param['NOT_OBS_THRESHOLD'] - 9.
         
-        # Objects with zbest on the closed grid interval
-        in_grid = np.isfinite(self.zbest)
-        in_grid &= (self.zbest >= self.zgrid[0])
-        in_grid &= (self.zbest <= self.zgrid[-1])
-        idx = self.idx[in_grid]
+        if audit_fixes:
+            # Objects with zbest on the closed grid interval, per-object 
+            # seeds (audit C4, C12e)
+            in_grid = np.isfinite(self.zbest)
+            in_grid &= (self.zbest >= self.zgrid[0])
+            in_grid &= (self.zbest <= self.zgrid[-1])
+            idx = self.idx[in_grid]
         
-        # Base seed for per-object draws (python path)
-        draw_seed = self.random_seed
-        if draw_seed is None:
-            draw_seed = int(np.random.SeedSequence().entropy % 2**32)
+            # Base seed for per-object draws (python path)
+            draw_seed = self.random_seed
+            if draw_seed is None:
+                draw_seed = int(np.random.SeedSequence().entropy % 2**32)
+        else:
+            idx = self.idx[self.zbest > self.zgrid[0]]
+            np.random.seed(self.random_seed)
+            draw_seed = None
         
         if n_proc < 0:
             n_proc = np.maximum(mp.cpu_count() - 2, 1)
@@ -3934,7 +4155,8 @@ class PhotoZ(object):
                            self.zbest[idx]) + worker_args_tuple[4:]
             
             _ix, _frest = worker_func(idx, *worker_args, 0, 
-                                      random_seed=draw_seed)
+                                      random_seed=draw_seed,
+                                      audit_fixes=audit_fixes)
             f_rest[_ix,:,:] = _frest
         else:
             # Parallel execution
@@ -3951,7 +4173,8 @@ class PhotoZ(object):
                      fnu_corr[idx[i::skip],:], efnu_corr[idx[i::skip],:],
                      izbest[idx[i::skip]], self.zbest[idx[i::skip]])
                      + worker_args_tuple[4:], 
-                    kwds={'threads': skip, 'random_seed': draw_seed}
+                    kwds={'threads': skip, 'random_seed': draw_seed,
+                          'audit_fixes': audit_fixes}
                 )
                 for i in range(skip)
             ]
@@ -4041,7 +4264,12 @@ class PhotoZ(object):
         has_chi2 = (self.chi2_fit != 0).sum(axis=1) > 0 
         #min_chi2 = self.chi2_fit[has_chi2,:].min(axis=1)
         
-        loglike = -np.asarray(self.chi2_fit[has_chi2,:], dtype=np.float64)/2.
+        if self.audit_fixes:
+            # float64 arithmetic (audit C6)
+            loglike = -np.asarray(self.chi2_fit[has_chi2,:], 
+                                  dtype=np.float64)/2.
+        else:
+            loglike = -self.chi2_fit[has_chi2,:]/2.
         #pz = np.exp(-(self.chi2_fit[has_chi2,:].T-min_chi2)/2.).T
         
         if self.param['VERBOSITY'] >= 2:
@@ -4095,7 +4323,9 @@ class PhotoZ(object):
         
         if in_place:
             self.lnp[has_chi2,:] = lnp
-            self.lnp[~has_chi2,:] = -np.inf
+            if self.audit_fixes:
+                # Not fit: exp(lnp) = 0 (audit C8)
+                self.lnp[~has_chi2,:] = -np.inf
             self.lnpmax[has_chi2] = -log_norm
         
             self.lnp_with_prior = prior
@@ -4138,8 +4368,12 @@ class PhotoZ(object):
     def n_min_colors(self):
         """
         Minimum number of valid bands (``efnu > 0``) for an object to be 
-        fit, from the ``N_MIN_COLORS`` parameter (2 if not set).
+        fit, from the ``N_MIN_COLORS`` parameter (2 if not set).  Always 2
+        without `audit_fixes`, as in upstream eazy-py (audit C12a).
         """
+        if not self.audit_fixes:
+            return 2
+            
         val = self.param.params.get('N_MIN_COLORS', None)
         try:
             return int(float(val))
@@ -4179,7 +4413,10 @@ class PhotoZ(object):
         """
         self.compute_lnp(prior=prior, beta_prior=beta_prior, 
                          clip_wavelength=clip_wavelength)
-                         
+        
+        if not self.audit_fixes:
+            return self._maxlnp_redshift_legacy()
+            
         # Objects that have been fit
         has_chi2 = (self.chi2_fit != 0).sum(axis=1) > 0 
                                    
@@ -4246,6 +4483,51 @@ class PhotoZ(object):
         del(c1)
         del(c0)
         del(_m)
+        
+        return zbest, lnpmax
+
+
+    def _maxlnp_redshift_legacy(self):
+        """
+        Upstream eazy-py version of 
+        `~eazy.photoz.PhotoZ.get_maxlnp_redshift` (after `compute_lnp`), 
+        used without `audit_fixes`: maxima at the first grid point give 
+        -1, unconstrained parabola vertex, ``ARRAY_DTYPE`` arithmetic and 
+        ``maxlnp = 0`` at grid maxima (audit C1, C11, C12b, C12c, B12)
+        """
+        # Objects that have been fit
+        has_chi2 = (self.chi2_fit != 0).sum(axis=1) > 0 
+                                   
+        izmax = np.argmax(self.lnp, axis=1)*has_chi2
+        
+        zbest = self.zgrid[izmax]
+        lnpmax = np.zeros_like(zbest)
+        
+        zbest[izmax == 0] = -1
+        
+        mask = (izmax > 0) & (izmax < self.NZ-1) & has_chi2
+        
+        if mask.sum() == 0:
+            return zbest, lnpmax
+            
+        # Analytic parabola fit
+        iz_ = izmax[self.idx[mask]]
+        
+        _x = np.array([self.zgrid[iz-1:iz+2] for iz in iz_])
+        _y = np.array([self.lnp[iobj, iz-1:iz+2] 
+                       for iz, iobj in zip(iz_, self.idx[mask])])
+
+        dx = np.diff(_x, axis=1).T
+        dx2 = np.diff(_x**2, axis=1).T
+        dy = np.diff(_y, axis=1).T
+
+        c2 = (dy[1]/dx[1] - dy[0]/dx[0]) / (dx2[1]/dx[1] - dx2[0]/dx[0])
+        c1 = (dy[0] - c2 * dx2[0])/dx[0]
+        c0 = _y.T[0] - c1*_x.T[0] - c2*_x.T[0]**2
+        
+        _m = self.idx[mask]
+        zbest[_m] = -c1/2/c2
+        lnpmax[_m] = c2*zbest[_m]**2+c1*zbest[_m]+c0
         
         return zbest, lnpmax
 
@@ -4318,10 +4600,15 @@ class PhotoZ(object):
         zsq = np.dot(self.zgrid[:,None], np.ones_like(self.zgrid)[None,:])
         L = self._loss((zsq-self.zgrid)/(1+self.zgrid))
         
-        Rz = np.zeros_like(self.lnp)
-        
         has_chi2 = (self.chi2_fit != 0).sum(axis=1) > 0 
-        hasz = self.zbest >= self.zgrid[0]
+        
+        if self.audit_fixes:
+            # zml at the first grid point is valid (audit C1)
+            Rz = np.zeros_like(self.lnp)
+            hasz = self.zbest >= self.zgrid[0]
+        else:
+            Rz = self.lnp*0.
+            hasz = self.zbest > self.zgrid[0]
         idx = self.idx[hasz & (has_chi2)]
         
         for i in idx:
@@ -4343,7 +4630,10 @@ class PhotoZ(object):
         "Risk" function from Tanaka et al. 2017
         """
         has_chi2 = (self.chi2_fit != 0).sum(axis=1) > 0 
-        mask = (has_chi2) & (self.zbest >= self.zgrid[0])
+        if self.audit_fixes:
+            mask = (has_chi2) & (self.zbest >= self.zgrid[0])
+        else:
+            mask = (has_chi2) & (self.zbest > self.zgrid[0])
         
         zbest_grid = np.dot(self.zbest[mask, None],
                             np.ones_like(self.zgrid)[None,:])
@@ -4424,7 +4714,10 @@ class PhotoZ(object):
         zgrid_zoom = utils.log_zgrid(zr=zr,dz=self.param['Z_STEP']/oversample)
                 
         # Objects that were fit and have redshift information
-        ok = self.has_zinfo
+        if self.audit_fixes:
+            ok = self.has_zinfo
+        else:
+            ok = self.zbest > self.zgrid[0]
         if selection is not None:
             ok &= selection
         
@@ -4485,7 +4778,10 @@ class PhotoZ(object):
         import peakutils
         
         # Objects that were fit
-        ok = (self.chi2_fit != 0).sum(axis=1) > 0 
+        if self.audit_fixes:
+            ok = (self.chi2_fit != 0).sum(axis=1) > 0 
+        else:
+            ok = self.zbest > self.zgrid[0]
 
         peaks = [0]*self.NOBJ
         numpeaks = np.zeros(self.NOBJ, dtype=int)
@@ -4762,7 +5058,10 @@ class PhotoZ(object):
                 # (e.g., zbest = -1 rows) are left as NaN so that the *_p
                 # columns get the same fill as the point estimates
                 rest_draws = np.array(rest_draws)
-                rest_draws[~np.isfinite(rest_draws)] = np.nan
+                if self.audit_fixes:
+                    rest_draws[~np.isfinite(rest_draws)] = np.nan
+                else:
+                    rest_draws[~np.isfinite(rest_draws)] = 0.
         else:
             draws_norm = None
             coeffs_draws = None
@@ -4797,14 +5096,14 @@ class PhotoZ(object):
                     if templ.NZ == 0:
                         iz = iz0
                         temp_matrix[:, _i] = temp_par[_i, iz]
-                    elif self.tempfilt_redshift_type == 'interp':
+                    elif self._sps_redshift_types[0] == 'interp':
                         # Linear in z between slices, same as zindex interp
                         par_int = np.interp(zb, templ.redshifts,
                                             temp_par[_i, :])
                         temp_matrix[:, _i] = par_int
                     else:
                         iz = templ.zindex(zb, 
-                                  redshift_type=self.tempfilt_redshift_type)
+                                  redshift_type=self._sps_redshift_types[1])
                         temp_matrix[:, _i] = temp_par[_i, iz]
                 
                 temp_par_zdep[par] = temp_matrix        
@@ -5092,11 +5391,15 @@ class PhotoZ(object):
             for col in par_draws_table:
                 pcol = col+'_p'
                 #print('xxx', col, par_draws_table[col].shape)
-                with warnings.catch_warnings():
-                    # All-NaN rows -> NaN, filled below
-                    warnings.simplefilter('ignore', RuntimeWarning)
-                    tab[pcol] = np.nanpercentile(par_draws_table[col],
+                if self.audit_fixes:
+                    with warnings.catch_warnings():
+                        # All-NaN rows -> NaN, filled below
+                        warnings.simplefilter('ignore', RuntimeWarning)
+                        tab[pcol] = np.nanpercentile(par_draws_table[col],
                                                  percentile_limits, axis=0).T
+                else:
+                    tab[pcol] = np.percentile(par_draws_table[col],
+                                              percentile_limits, axis=0).T
                 
                 if col in column_formats:
                     tab[pcol].format = column_formats[col]
@@ -5399,14 +5702,14 @@ calculations.
                     if templ.NZ == 0:
                         iz = iz0
                         temp_matrix[:, _i] = temp_par[_i, iz]
-                    elif self.tempfilt_redshift_type == 'interp':
+                    elif self._sps_redshift_types[0] == 'interp':
                         # Linear in z between slices, same as zindex interp
                         par_int = np.interp(zb, templ.redshifts,
                                             temp_par[_i, :])
                         temp_matrix[:, _i] = par_int
                     else:
                         iz = templ.zindex(zb, 
-                                  redshift_type=self.tempfilt_redshift_type)
+                                  redshift_type=self._sps_redshift_types[1])
                         temp_matrix[:, _i] = temp_par[_i, iz]
                 
                 temp_par_zdep[par] = temp_matrix        
@@ -5869,16 +6172,19 @@ calculations.
         )
         
         tab['z_ml'] = self.zbest
+        
+        # Grid-edge flag (audit C1), only with the fixes
         zml_edge = getattr(self, 'zml_edge', None)
-        if zml_edge is None:
+        if (zml_edge is None) & self.audit_fixes:
             zml_edge = np.zeros(self.NOBJ, dtype=np.int8)
             has_chi2 = (self.chi2_fit != 0).sum(axis=1) > 0
             zml_edge[has_chi2 & (self.zbest == self.zgrid[0])] = -1
             zml_edge[has_chi2 & (self.zbest == self.zgrid[-1])] = 1
-            
-        tab['z_ml_edge'] = zml_edge
-        tab['z_ml_edge'].description = ('-1/+1: max lnp at first/last '
-                                        'zgrid point')
+        
+        if self.audit_fixes:
+            tab['z_ml_edge'] = zml_edge
+            tab['z_ml_edge'].description = ('-1/+1: max lnp at first/last '
+                                            'zgrid point')
         tab['z_ml_chi2'] = self.chi2_best 
         tab['z_ml_risk'] = self.zbest_risk
             
@@ -6111,12 +6417,13 @@ calculations.
             tempfilt = TemplateGrid(self.zgrid, template_list, 
                                     RES=self.RES, 
                                     f_numbers=self.f_numbers, 
-                                    add_igm=apply_igm_from_param(self.param),
+                                    add_igm=self.tempfilt_add_igm,
                                     redshift_type=self.tempfilt_redshift_type,
                                     galactic_ebv=self.MW_EBV,
                                     Eb=self.param['SCALE_2175_BUMP'], 
                                     cosmology=self.cosmology, 
-                                    array_dtype=self.ARRAY_DTYPE)
+                                    array_dtype=self.ARRAY_DTYPE,
+                                    audit_fixes=self.audit_fixes)
         else:
             tempfilt = None
         
@@ -6459,6 +6766,83 @@ calculations.
         self.set_sys_err(positive=True, in_place=True)
 
 
+    def _fit_stars_legacy(self, filter_mask=None, wave_lim=[3000, 4.e4], sys_err=None, subset=None):
+        """
+        Upstream eazy-py stellar template fit, used by 
+        `~eazy.photoz.PhotoZ.fit_phoenix_stars` without `audit_fixes`
+        """
+        # Least squares normalization of stellar templates
+        if subset is None:
+
+            if sys_err is None:
+                _wht = 1/(self.efnu**2+(self.param.params['SYS_ERR']*self.fnu)**2)
+            else:
+                _wht = 1/(self.efnu**2+(sys_err*self.fnu)**2)
+        
+            _wht /= self.zp**2
+            _wht[(~self.ok_data) | (self.efnu <= 0)] = 0
+
+        else:
+            if sys_err is None:
+                _wht = 1.0/(
+                    self.efnu[subset,:]**2 
+                    + (self.param.params['SYS_ERR'] * self.fnu[subset,:])**2
+                )
+            else:
+                _wht = 1.0 / (
+                    self.efnu[subset,:]**2 + (sys_err * self.fnu[subset,:])**2
+                )
+        
+            _wht /= self.zp**2
+            _wht[(~self.ok_data[subset,:]) | (self.efnu[subset,:] <= 0)] = 0
+            
+        clip_filter = (self.pivot < wave_lim[0]) | (self.pivot > wave_lim[1])
+        if filter_mask is not None:
+             clip_filter &= filter_mask
+             
+        _wht[:, clip_filter] = 0
+            
+        if subset is None:
+            _num = np.dot(self.fnu * self.zp * _wht, self.star_flux)
+        else:
+            _num = np.dot(self.fnu[subset,:] * self.zp * _wht, self.star_flux)
+            
+        _den= np.dot(1*_wht, self.star_flux**2)
+        _den[_den == 0] = 0
+        star_tnorm = _num/_den
+        
+        # Chi-squared
+        star_chi2 = np.zeros(star_tnorm.shape, dtype=np.float32)
+        for i in range(self.NSTAR):
+            _m = star_tnorm[:,i:i+1]*self.star_flux[:,i]
+            if subset is None:
+                star_chi2[:,i] = (
+                    (self.fnu * self.zp - _m)**2 * _wht
+                ).sum(axis=1)
+            else:
+                star_chi2[:,i] = (
+                    (self.fnu[subset,:] * self.zp - _m)**2 * _wht
+                ).sum(axis=1)
+        
+        # "Best" stellar template
+        star_min_ix = np.argmin(star_chi2, axis=1)
+        star_min_chi2 = star_chi2.min(axis=1)
+        
+        if subset is None:
+            star_min_chinu = star_min_chi2 / (self.nusefilt - 1)
+            star_gal_chi2 = (
+                (self.fnu * self.zp - self.fmodel)**2 *_wht
+            ).sum(axis=1)
+        else:
+            star_min_chinu = star_min_chi2 / (self.nusefilt[subset] - 1)
+            star_gal_chi2 = (
+                (self.fnu[subset,:] * self.zp - self.fmodel[subset,:])**2 * _wht
+            ).sum(axis=1)
+
+        return (star_tnorm, star_chi2, star_min_ix, star_min_chi2, 
+                star_min_chinu, star_gal_chi2)
+
+
     def fit_phoenix_stars(self, filter_mask=None, wave_lim=[3000, 4.e4], apply_extcorr=False, sys_err=None, stars=None, sonora=True, just_dwarfs=False, lowz_kwargs={}, subset=None):
         """
         Fit grid of Phoenix stars
@@ -6564,66 +6948,74 @@ calculations.
 
         self.NSTAR = self.star_flux.shape[1]
 
-        # Least squares normalization of stellar templates
-        if subset is None:
-            sl = slice(None)
+        if not self.audit_fixes:
+            # Upstream: SYS_ERR counted twice, filter_mask AND, 
+            # nusefilt DOF (audit A2, A3, C10)
+            (star_tnorm, star_chi2, star_min_ix, star_min_chi2,
+             star_min_chinu, star_gal_chi2) = self._fit_stars_legacy(
+                 filter_mask=filter_mask, wave_lim=wave_lim, 
+                 sys_err=sys_err, subset=subset)
         else:
-            sl = subset
+            # Least squares normalization of stellar templates
+            if subset is None:
+                sl = slice(None)
+            else:
+                sl = subset
         
-        fnu = self.fnu[sl,:]
-        efnu_orig = self.efnu_orig[sl,:]
-        ok_data = self.ok_data[sl,:]
+            fnu = self.fnu[sl,:]
+            efnu_orig = self.efnu_orig[sl,:]
+            ok_data = self.ok_data[sl,:]
         
-        # Fit in the same flux space as the galaxy fit: fnu*ext_redden*zp
-        scl = self.ext_redden*self.zp
-        fnu_corr = fnu*scl
+            # Fit in the same flux space as the galaxy fit: fnu*ext_redden*zp
+            scl = self.ext_redden*self.zp
+            fnu_corr = fnu*scl
         
-        # Variance from the catalog uncertainties with a single systematic
-        # term applied to positive fluxes, as in `set_sys_err`
-        if sys_err is None:
-            sys_err = self.param.params['SYS_ERR']
+            # Variance from the catalog uncertainties with a single systematic
+            # term applied to positive fluxes, as in `set_sys_err`
+            if sys_err is None:
+                sys_err = self.param.params['SYS_ERR']
         
-        with np.errstate(invalid='ignore', divide='ignore', over='ignore'):
-            var = efnu_orig**2 + (sys_err*np.maximum(fnu, 0.))**2
-            var *= scl**2
-            ok = ok_data & (efnu_orig > 0) & np.isfinite(var) & (var > 0)
-            _wht = np.zeros(var.shape)
-            _wht[ok] = 1./var[ok]
+            with np.errstate(invalid='ignore', divide='ignore', over='ignore'):
+                var = efnu_orig**2 + (sys_err*np.maximum(fnu, 0.))**2
+                var *= scl**2
+                ok = ok_data & (efnu_orig > 0) & np.isfinite(var) & (var > 0)
+                _wht = np.zeros(var.shape)
+                _wht[ok] = 1./var[ok]
         
-        # Filters to use: inside wave_lim and True in filter_mask
-        clip_filter = (self.pivot < wave_lim[0]) | (self.pivot > wave_lim[1])
-        if filter_mask is not None:
-            clip_filter |= ~np.asarray(filter_mask, dtype=bool)
+            # Filters to use: inside wave_lim and True in filter_mask
+            clip_filter = (self.pivot < wave_lim[0]) | (self.pivot > wave_lim[1])
+            if filter_mask is not None:
+                clip_filter |= ~np.asarray(filter_mask, dtype=bool)
              
-        _wht[:, clip_filter] = 0
-        fnu_corr = np.where(_wht > 0, fnu_corr, 0.)
+            _wht[:, clip_filter] = 0
+            fnu_corr = np.where(_wht > 0, fnu_corr, 0.)
         
-        _num = np.dot(fnu_corr * _wht, self.star_flux)
-        _den= np.dot(1*_wht, self.star_flux**2)
-        with np.errstate(invalid='ignore', divide='ignore'):
-            star_tnorm = _num/_den
+            _num = np.dot(fnu_corr * _wht, self.star_flux)
+            _den= np.dot(1*_wht, self.star_flux**2)
+            with np.errstate(invalid='ignore', divide='ignore'):
+                star_tnorm = _num/_den
         
-        # Chi-squared
-        star_chi2 = np.zeros(star_tnorm.shape, dtype=np.float32)
-        for i in range(self.NSTAR):
-            _m = star_tnorm[:,i:i+1]*self.star_flux[:,i]
-            star_chi2[:,i] = ((fnu_corr - _m)**2 * _wht).sum(axis=1)
+            # Chi-squared
+            star_chi2 = np.zeros(star_tnorm.shape, dtype=np.float32)
+            for i in range(self.NSTAR):
+                _m = star_tnorm[:,i:i+1]*self.star_flux[:,i]
+                star_chi2[:,i] = ((fnu_corr - _m)**2 * _wht).sum(axis=1)
         
-        # "Best" stellar template
-        star_min_ix = np.argmin(star_chi2, axis=1)
-        star_min_chi2 = star_chi2.min(axis=1)
+            # "Best" stellar template
+            star_min_ix = np.argmin(star_chi2, axis=1)
+            star_min_chi2 = star_chi2.min(axis=1)
         
-        # Degrees of freedom from the bands actually used
-        nuse = (_wht > 0).sum(axis=1)
-        with np.errstate(invalid='ignore', divide='ignore'):
-            star_min_chinu = star_min_chi2 / (nuse - 1)
+            # Degrees of freedom from the bands actually used
+            nuse = (_wht > 0).sum(axis=1)
+            with np.errstate(invalid='ignore', divide='ignore'):
+                star_min_chinu = star_min_chi2 / (nuse - 1)
         
-        star_min_chinu[nuse <= 1] = np.nan
+            star_min_chinu[nuse <= 1] = np.nan
         
-        # Galaxy model in the same space, only where there is a galaxy fit
-        fmodel = self.fmodel[sl,:]
-        star_gal_chi2 = ((fnu_corr - fmodel)**2 * _wht).sum(axis=1)
-        star_gal_chi2[~np.any(fmodel != 0, axis=1)] = np.nan
+            # Galaxy model in the same space, only where there is a galaxy fit
+            fmodel = self.fmodel[sl,:]
+            star_gal_chi2 = ((fnu_corr - fmodel)**2 * _wht).sum(axis=1)
+            star_gal_chi2[~np.any(fmodel != 0, axis=1)] = np.nan
 
         if subset is None:
             # Set attributes
@@ -6673,7 +7065,7 @@ def _obj_nnls(coeffs, A, fnu_i, efnu_i):
 
 
 class TemplateGrid(object):
-    def __init__(self, zgrid, templates, RES='FILTERS.RES.latest', f_numbers=[156], add_igm=True, galactic_ebv=0, Eb=0, n_proc=4, interpolator=None, filters=None, verbose=2, cosmology=None, array_dtype=np.float32, tempfilt_data=None, redshift_type=None):
+    def __init__(self, zgrid, templates, RES='FILTERS.RES.latest', f_numbers=[156], add_igm=True, galactic_ebv=0, Eb=0, n_proc=4, interpolator=None, filters=None, verbose=2, cosmology=None, array_dtype=np.float32, tempfilt_data=None, redshift_type=None, audit_fixes=None):
         """
         Integrate filters through filters on a redshift grid
         
@@ -6732,6 +7124,12 @@ class TemplateGrid(object):
             If None, use the module default 
             `eazy.photoz.TEMPLATE_REDSHIFT_TYPE` at the time of the call.
             Stored as the ``redshift_type`` attribute.
+        
+        audit_fixes : None, bool
+            Apply the audit fixes (keep the parallel results for 
+            ``verbose <= 1``, clip redshifts within rounding of the grid 
+            edges in ``__call__``).  If None, use `eazy.fixes.AUDIT_FIXES`.
+            Stored as the ``audit_fixes`` attribute.
             
         Attributes
         ----------
@@ -6767,6 +7165,7 @@ class TemplateGrid(object):
         self.galactic_ebv = galactic_ebv
         self.ARRAY_DTYPE = array_dtype
         self.redshift_type = check_template_redshift_type(redshift_type)
+        self.audit_fixes = fixes_module.enabled(audit_fixes)
         
         if cosmology is None:
             cosmology = WMAP9
@@ -6825,7 +7224,10 @@ class TemplateGrid(object):
                 
                 for res in tqdm(jobs):
                     itemp, tf_i = res.get(timeout=MULTIPROCESSING_TIMEOUT)
-                    self.tempfilt[:,itemp,:] = tf_i        
+                    # Upstream only kept the results with verbose > 1
+                    # (audit B5)
+                    if self.audit_fixes | (verbose > 1):
+                        self.tempfilt[:,itemp,:] = tf_i        
             
                 if verbose > 1:
                     for itemp in range(self.NTEMP):
@@ -7013,7 +7415,9 @@ class TemplateGrid(object):
         moved onto ``zgrid[0]`` or ``zgrid[-1]``.  The interpolator returns 
         NaN for redshifts further outside the grid.
         """
-        z = self._clip_to_edges(z)
+        if getattr(self, 'audit_fixes', True):
+            z = self._clip_to_edges(z)
+            
         return self.spline(z)*self.scale[:,None]
 
 
@@ -7288,7 +7692,7 @@ def _object_random_seeds(random_seed, ix, stream=0):
     return (x >> np.uint64(32)).astype(np.uint32)
 
 
-def _fit_at_zbest_group(ix, fnu_corr, efnu_corr, zbest, zp, get_err, fitter, renorm_t, hess_threshold, tempfilt, TEF, ARRAY_DTYPE, threads=0, random_seed=None):
+def _fit_at_zbest_group(ix, fnu_corr, efnu_corr, zbest, zp, get_err, fitter, renorm_t, hess_threshold, tempfilt, TEF, ARRAY_DTYPE, threads=0, random_seed=None, audit_fixes=None):
     """
     Standalone function for fitting individual objects and getting 
     coefficients and random draws.
@@ -7297,7 +7701,13 @@ def _fit_at_zbest_group(ix, fnu_corr, efnu_corr, zbest, zp, get_err, fitter, ren
     `random_seed` is not None, the draws of each object are seeded from
     (`random_seed`, ``ix``).  If draws are requested but can't be generated
     (invalid fit or singular covariance), ``efmodel = -1``.
+    
+    Without `audit_fixes` (None: `eazy.fixes.AUDIT_FIXES`), objects with 
+    ``zgrid[0] < zbest < zgrid[-1]`` are fit and `efmodel` is not flagged,
+    as in upstream eazy-py.
     """
+    audit_fixes = fixes_module.enabled(audit_fixes)
+    
     NOBJ = len(ix)
     NTEMP = tempfilt.NTEMP
     NFILT = tempfilt.NFILT
@@ -7318,9 +7728,13 @@ def _fit_at_zbest_group(ix, fnu_corr, efnu_corr, zbest, zp, get_err, fitter, ren
     else:
         seeds = None
     
-    idx_iter = np.where(np.isfinite(zbest) &
-                        (zbest >= tempfilt.zgrid[0]) & 
-                        (zbest <= tempfilt.zgrid[-1]))[0]
+    if audit_fixes:
+        idx_iter = np.where(np.isfinite(zbest) &
+                            (zbest >= tempfilt.zgrid[0]) & 
+                            (zbest <= tempfilt.zgrid[-1]))[0]
+    else:
+        idx_iter = np.where((zbest > tempfilt.zgrid[0]) & 
+                            (zbest < tempfilt.zgrid[-1]))[0]
     
     for iobj in idx_iter:
         zi = zbest[iobj]
@@ -7341,7 +7755,13 @@ def _fit_at_zbest_group(ix, fnu_corr, efnu_corr, zbest, zp, get_err, fitter, ren
         coeffs_best[iobj,:] = coeffs
         fmodel[iobj,:] = fmod
         
-        if get_err > 0:
+        if (get_err > 0) & (not audit_fixes):
+            if draws is not None:
+                efm = np.diff(np.percentile(np.dot(draws, A), [16,84], axis=0), axis=0)/2.
+                efmodel[iobj,:] = efm
+                coeffs_draws[iobj, :, :] = draws
+                
+        elif get_err > 0:
             if draws is None:
                 efmodel[iobj,:] = -1
             elif not np.all(np.isfinite(draws)):
@@ -7354,13 +7774,16 @@ def _fit_at_zbest_group(ix, fnu_corr, efnu_corr, zbest, zp, get_err, fitter, ren
             
     return ix, coeffs_best, fmodel, efmodel, chi2_best, coeffs_draws
 
-def _fit_rest_group(ix, fnu_corr, efnu_corr, izbest, zbest, zp, get_err, fitter, renorm_t, hess_threshold, tempfilt, ARRAY_DTYPE, rf_tempfilt, percentiles, rf_lc, pad_width, max_err, threads=0, random_seed=None):
+def _fit_rest_group(ix, fnu_corr, efnu_corr, izbest, zbest, zp, get_err, fitter, renorm_t, hess_threshold, tempfilt, ARRAY_DTYPE, rf_tempfilt, percentiles, rf_lc, pad_width, max_err, threads=0, random_seed=None, audit_fixes=None):
     """
     Standalone function for fitting rest-frame fluxes for individual objects
     
     Objects with ``zgrid[0] <= zbest <= zgrid[-1]`` are fit.  If 
     `random_seed` is not None, the draws of each object are seeded from
     (`random_seed`, ``ix``).
+    
+    Without `audit_fixes` (None: `eazy.fixes.AUDIT_FIXES`), objects with 
+    ``zgrid[0] < zbest < zgrid[-1]`` are fit, as in upstream eazy-py.
     """
     from tqdm import tqdm
     
@@ -7371,8 +7794,11 @@ def _fit_rest_group(ix, fnu_corr, efnu_corr, izbest, zbest, zp, get_err, fitter,
                       dtype=ARRAY_DTYPE)
     
     # Valid objects to fit in this chunk
-    mask = np.isfinite(zbest)
-    mask &= (zbest >= tempfilt.zgrid[0]) & (zbest <= tempfilt.zgrid[-1])
+    if fixes_module.enabled(audit_fixes):
+        mask = np.isfinite(zbest)
+        mask &= (zbest >= tempfilt.zgrid[0]) & (zbest <= tempfilt.zgrid[-1])
+    else:
+        mask = (zbest > tempfilt.zgrid[0]) & (zbest < tempfilt.zgrid[-1])
     
     if random_seed is not None:
         seeds = _object_random_seeds(random_seed, ix, stream=1)
@@ -7719,14 +8145,16 @@ def template_lsq(fnu_i, efnu_i, Ain, TEFz, zp, ndraws, fitter, renorm_t, hess_th
 
     return chi2_i, coeffs_i, fmodel, coeffs_draw
 
-def _fit_rest_group_numba(ix, fnu_corr, efnu_corr, izbest, zbest, zp, renorm_t, hess_threshold, tempfilt, ARRAY_DTYPE, rf_tempfilt, percentile_sigma_multipliers, rf_lc, pivot, pad_width, max_err, threads=0, random_seed=None):
+def _fit_rest_group_numba(ix, fnu_corr, efnu_corr, izbest, zbest, zp, renorm_t, hess_threshold, tempfilt, ARRAY_DTYPE, rf_tempfilt, percentile_sigma_multipliers, rf_lc, pivot, pad_width, max_err, threads=0, random_seed=None, audit_fixes=None):
     """
     Multiprocessing worker for numba-based rest-frame flux calculation.
     
     Objects with ``zgrid[0] <= zbest <= zgrid[-1]`` are fit.  The 
     percentiles are analytic, so `random_seed` is not used (accepted for
-    call compatibility with `~eazy.photoz._fit_rest_group`).
+    call compatibility with `~eazy.photoz._fit_rest_group`).  
+    `audit_fixes` selects the NNLS solver (`eazy.fixes`).
     """
+    audit_fixes = fixes_module.enabled(audit_fixes)
     from .numba_utils import _single_object_rest_fluxes_refit
     from tqdm import tqdm
     
@@ -7747,7 +8175,8 @@ def _fit_rest_group_numba(ix, fnu_corr, efnu_corr, izbest, zbest, zp, renorm_t, 
         f_rest[iobj, :, :] = _single_object_rest_fluxes_refit(
             fnu_corr[iobj,:], efnu_corr[iobj,:], z, A, zp, 
             rf_tempfilt[iz,:,:], rf_lc, pivot, pad_width, max_err, 
-            renorm_t, hess_threshold, percentile_sigma_multipliers
+            renorm_t, hess_threshold, percentile_sigma_multipliers,
+            audit_fixes
         )
         
     return ix, f_rest
@@ -7755,9 +8184,13 @@ def _fit_rest_group_numba(ix, fnu_corr, efnu_corr, izbest, zbest, zp, renorm_t, 
 def _fit_at_zbest_group_numba(ix, fnu_corr, efnu_corr, zbest, zp, ndraws,
                              fitter, renorm_t, hess_threshold,
                              tempfilt, TEF, ARRAY_DTYPE, threads=0,
-                             random_seed=None):
+                             random_seed=None, audit_fixes=None):
     """
     Multiprocessing worker for numba-based fit_at_zbest.
+    
+    `audit_fixes` (None: `eazy.fixes.AUDIT_FIXES`) selects the NNLS solver
+    and the ``efmodel = -1`` flags (see 
+    `~eazy.numba_utils._single_object_fit_at_zbest_numba`).
     
     Objects with ``zgrid[0] <= zbest <= zgrid[-1]`` are fit.  If 
     `random_seed` is not None, numba's random state is seeded per object
@@ -7766,6 +8199,8 @@ def _fit_at_zbest_group_numba(ix, fnu_corr, efnu_corr, zbest, zp, ndraws,
     """
     from .numba_utils import (_single_object_fit_at_zbest_numba, 
                               seed_numba_rng)
+    
+    audit_fixes = fixes_module.enabled(audit_fixes)
     
     NOBJ = len(ix)
     NTEMP = tempfilt.NTEMP
@@ -7798,7 +8233,7 @@ def _fit_at_zbest_group_numba(ix, fnu_corr, efnu_corr, zbest, zp, ndraws,
         
         chi2, coeffs, fmod, efmod, cdraws = _single_object_fit_at_zbest_numba(
             fnu_corr[iobj,:], efnu_corr[iobj,:], A, TEFz, zp, NDRAWS,
-            renorm_t, hess_threshold
+            renorm_t, hess_threshold, audit_fixes
         )
         
         coeffs_best[iobj,:] = coeffs

@@ -18,7 +18,9 @@ Demonstration below on fitting time over 4 cores on a 100,000 galaxy catalogue w
 
 .. image:: https://github.com/tHarvey303/eazy-py/blob/master/scripts/numba_performance.png
 
-I also fixed a number of minor bugs in the upstream implementation, such as the application of the systematic error term twice in the stellar template fitting. 
+I also fixed a number of minor bugs in the upstream implementation, such as the application of the systematic error term twice in the stellar template fitting.
+The fixes are optional: by default the code reproduces upstream eazy-py exactly (including with ``use_numba``), and they are switched on with
+the ``AUDIT_FIXES`` parameter of a run (``params={'AUDIT_FIXES': 'y'}``) or globally with ``eazy.fixes.AUDIT_FIXES = True``.  See ``eazy/fixes.py``.
 
 Documentation will be here: https://eazy-py.readthedocs.io/, though it's essentially just the module API for now.
 
